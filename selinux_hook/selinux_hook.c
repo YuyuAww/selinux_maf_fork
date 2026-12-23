@@ -26,7 +26,7 @@
 #include "selinux_policy.h"
 
 KPM_NAME("selinux_MAF_fork");
-KPM_VERSION("1.1.9.2");
+KPM_VERSION("1.1.9.3");
 KPM_LICENSE("GPL v3");
 KPM_AUTHOR("Admire, 741afb7");
 KPM_DESCRIPTION("Audit and reject Magisk /sys/fs/selinux/access probes");
@@ -165,6 +165,11 @@ static void before_context_to_sid_state(hook_fargs5_t *a, void *u);
 static void before_context_to_sid_nostate(hook_fargs4_t *a, void *u);
 static bool install_inode_setxattr_hook(void);
 static bool install_context_to_sid_hook(void);
+static void before_selinux_netlink_send(hook_fargs2_t *a, void *u);
+static void after_selinux_netlink_send(hook_fargs2_t *a, void *u);
+static void before_selinux_secctx_to_secid(hook_fargs3_t *a, void *u);
+static void after_selinux_secctx_to_secid(hook_fargs3_t *a, void *u);
+static bool install_netlink_hooks(void);
 
 /*
  * Patch the seqno field (5th whitespace-separated token, formatted as "%u")
@@ -1591,7 +1596,9 @@ static void before_selinux_setprocattr_clean_eval(hook_fargs3_t *a, void *u)
                 (void *)a->arg1, (size_t)a->arg2);
     }
 
-    if (should_bypass_clean_filter(uid) || !str_eq_lit(name, "current"))
+    if (should_bypass_clean_filter(uid))
+        return;
+    if (!str_eq_lit(name, "current") && !str_eq_lit(name, "sockcreate"))
         return;
 
     if (!enter_clean_eval_scope())
@@ -1645,8 +1652,8 @@ static void before_context_to_sid_common(hook_fargs7_t *a, const char *context,
     u32 clean_sid = 0;
     int rc;
 
-    if (!current_in_inode_clean_eval_scope() || force ||
-        !selinux_policy_backend_ready())
+    if (!(current_in_inode_clean_eval_scope() || current_in_clean_eval_scope()) ||
+        force || !selinux_policy_backend_ready())
         return;
     rc = selinux_policy_context_to_sid(context, context_len, &clean_sid, gfp);
     if (rc) {
@@ -1812,6 +1819,92 @@ static bool install_inode_setxattr_hook(void)
     return true;
 }
 
+/*
+ * Socket / netlink relabel path.
+ *
+ * A NETLINK_SELINUX socket label is changed with
+ * setxattr("/proc/self/fd/<fd>", "security.selinux", ctx), which lands in
+ * selinux_inode_setxattr() and is covered by the inode hook above.  Two more
+ * entry points reach the same context parser without touching an inode:
+ *   - selinux_secctx_to_secid()  (SCM_SECURITY / netlabel socket labels)
+ *   - selinux_netlink_send()     (per-message netlink permission checks)
+ * Both run in the caller's task context, so a clean-eval scope opened around
+ * them keeps the socket path on the clean policy as well.
+ */
+static void before_selinux_netlink_send(hook_fargs2_t *a, void *u)
+{
+    a->local.data0 = 0;
+    if (should_bypass_clean_filter(current_uid()))
+        return;
+    if (enter_clean_eval_scope())
+        a->local.data0 = 1;
+}
+
+static void after_selinux_netlink_send(hook_fargs2_t *a, void *u)
+{
+    if (a->local.data0)
+        leave_clean_eval_scope();
+}
+
+static void before_selinux_secctx_to_secid(hook_fargs3_t *a, void *u)
+{
+    a->local.data0 = 0;
+    if (should_bypass_clean_filter(current_uid()))
+        return;
+    if (enter_clean_eval_scope())
+        a->local.data0 = 1;
+}
+
+static void after_selinux_secctx_to_secid(hook_fargs3_t *a, void *u)
+{
+    if (a->local.data0)
+        leave_clean_eval_scope();
+}
+
+static bool install_netlink_hooks(void)
+{
+    unsigned long addr;
+    hook_err_t err;
+    bool any = false;
+
+    if (!clean_policydb_redirect_supported())
+        return false;
+
+    addr = (unsigned long)lookup_name_optional_suffix("selinux_netlink_send");
+    if (addr && g_hooks < (int)(sizeof(g_funcs) / sizeof(g_funcs[0]))) {
+        err = hook_wrap((void *)addr, 2, before_selinux_netlink_send,
+                        after_selinux_netlink_send, NULL);
+        if (err == HOOK_NO_ERR) {
+            record_inline_hook((void *)addr, before_selinux_netlink_send,
+                               after_selinux_netlink_send);
+            pr_info("[selinux_hook] netlink_send clean-eval hook installed @ %lx\n", addr);
+            any = true;
+        } else {
+            pr_warn("[selinux_hook] hook selinux_netlink_send failed err=%d\n", (int)err);
+        }
+    } else if (!addr) {
+        pr_warn("[selinux_hook] selinux_netlink_send unresolved, netlink path skipped\n");
+    }
+
+    addr = (unsigned long)lookup_name_optional_suffix("selinux_secctx_to_secid");
+    if (addr && g_hooks < (int)(sizeof(g_funcs) / sizeof(g_funcs[0]))) {
+        err = hook_wrap((void *)addr, 3, before_selinux_secctx_to_secid,
+                        after_selinux_secctx_to_secid, NULL);
+        if (err == HOOK_NO_ERR) {
+            record_inline_hook((void *)addr, before_selinux_secctx_to_secid,
+                               after_selinux_secctx_to_secid);
+            pr_info("[selinux_hook] secctx_to_secid clean-eval hook installed @ %lx\n", addr);
+            any = true;
+        } else {
+            pr_warn("[selinux_hook] hook selinux_secctx_to_secid failed err=%d\n", (int)err);
+        }
+    } else if (!addr) {
+        pr_warn("[selinux_hook] selinux_secctx_to_secid unresolved, socket secctx path skipped\n");
+    }
+
+    return any;
+}
+
 static bool install_context_to_sid_hook(void)
 {
     unsigned long addr;
@@ -1822,10 +1915,13 @@ static bool install_context_to_sid_hook(void)
     void *before;
     const char *symbol;
 
-    if (kver < VERSION(5, 5, 0)) {
-        pr_info("[selinux_hook] context-to-SID hook: legacy string_to_context_struct path\n");
-        return false;
-    }
+    /* Kernels older than 5.5 parse contexts inside string_to_context_struct(),
+     * which the policydb-arg0 redirect already covers.  Installing the
+     * context-to-SID hook there as well lets socket/netlink relabels resolve
+     * against the clean backend directly instead of relying on the arg0 swap. */
+    if (kver < VERSION(5, 5, 0))
+        pr_info("[selinux_hook] context-to-SID hook: legacy kernel, %s ABI\n",
+                selinux_state_arg_required() ? "state" : "nostate");
     if (g_hooks >= (int)(sizeof(g_funcs) / sizeof(g_funcs[0]))) {
         pr_warn("[selinux_hook] context-to-SID hook unavailable: hook record slots exhausted\n");
         return false;
@@ -1945,8 +2041,8 @@ static long init(const char *args, const char *event, void *__user r)
      * mismatch must leave the stock SELinux path available and must not abort
      * the rest of the module. */
     install_inode_setxattr_hook();
-    if (kver >= VERSION(5, 5, 0))
-        install_context_to_sid_hook();
+    install_context_to_sid_hook();
+    install_netlink_hooks();
 
     bool status_page_redirect = false;
     status_page_redirect = install_status_page_redirect();
