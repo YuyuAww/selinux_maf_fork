@@ -1,0 +1,36 @@
+name: Release v1.1.9.3
+
+on:
+  push:
+    paths:
+      - ".github/workflows/release-v1.1.9.3.yml"
+  workflow_dispatch:
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download built KPM
+        run: |
+          mkdir -p dist
+          curl -fsSL -o dist/selinux_hook_1.1.9.3.kpm \
+            https://github.com/YuyuAww/selinux_maf_build/releases/download/v1.1.9.3/selinux_hook_1.1.9.3.kpm
+          sha256sum dist/selinux_hook_1.1.9.3.kpm
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view v1.1.9.3 >/dev/null 2>&1; then
+            gh release upload v1.1.9.3 dist/selinux_hook_1.1.9.3.kpm --clobber
+          else
+            gh release create v1.1.9.3 dist/selinux_hook_1.1.9.3.kpm \
+              --title "selinux_MAF_fork v1.1.9.3 — netlink clean-eval" \
+              --notes "selinux_MAF_fork 1.1.9.3: hook selinux_netlink_send / selinux_secctx_to_secid into clean-eval scope, extend context-to-SID clean hook to 4.19, allow sockcreate setprocattr path." \
+              --latest
+          fi
