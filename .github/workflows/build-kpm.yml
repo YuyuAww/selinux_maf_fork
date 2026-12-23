@@ -32,6 +32,12 @@ jobs:
           submodules: 'recursive'
           fetch-depth: 1
 
+      - name: Apply pending patch
+        run: |
+          if [ -f netlink-clean-eval.patch ]; then
+            git apply --whitespace=nowarn netlink-clean-eval.patch
+          fi
+
       - name: Update system and install dependencies
         run: |
           sudo apt update -y
@@ -73,3 +79,11 @@ jobs:
           makeLatest: true
           omitBodyDuringUpdate: true
           replacesArtifacts: true
+
+      - name: Publish build release
+        if: success() && github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="kpm-$(date -u +%Y%m%d%H%M%S)-${{ github.run_number }}"
+          gh release create "$tag" target/*.kpm --title "$tag" --notes "Automated KPM build from ${{ github.sha }}" --latest
