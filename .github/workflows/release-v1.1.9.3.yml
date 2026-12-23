@@ -14,22 +14,31 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          submodules: 'recursive'
+          fetch-depth: 1
 
-      - name: Download built KPM
+      - name: Install compiler
         run: |
-          mkdir -p dist
-          curl -fsSL -o dist/selinux_hook_1.1.9.3.kpm \
-            https://github.com/YuyuAww/selinux_maf_build/releases/download/v1.1.9.3/selinux_hook_1.1.9.3.kpm
-          sha256sum dist/selinux_hook_1.1.9.3.kpm
+          curl -fsSL -o arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz https://armkeil.blob.core.windows.net/developer/Files/downloads/gnu/12.2.rel1/binrel/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz
+          tar -Jxf arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz
+
+      - name: Build kpm
+        env:
+          TARGET_COMPILE: ${{ github.workspace }}/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf/bin/aarch64-none-elf-
+        run: |
+          make -C selinux_hook
+          sha256sum selinux_hook/selinux_hook_1.1.9.3.kpm
+          strings selinux_hook/selinux_hook_1.1.9.3.kpm | grep -E '^version=1\.1\.9\.3$'
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if gh release view v1.1.9.3 >/dev/null 2>&1; then
-            gh release upload v1.1.9.3 dist/selinux_hook_1.1.9.3.kpm --clobber
+            gh release upload v1.1.9.3 selinux_hook/selinux_hook_1.1.9.3.kpm --clobber
           else
-            gh release create v1.1.9.3 dist/selinux_hook_1.1.9.3.kpm \
+            gh release create v1.1.9.3 selinux_hook/selinux_hook_1.1.9.3.kpm \
               --title "selinux_MAF_fork v1.1.9.3 — netlink clean-eval" \
               --notes "selinux_MAF_fork 1.1.9.3: hook selinux_netlink_send / selinux_secctx_to_secid into clean-eval scope, extend context-to-SID clean hook to 4.19, allow sockcreate setprocattr path." \
               --latest
