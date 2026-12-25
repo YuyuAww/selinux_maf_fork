@@ -38,7 +38,6 @@ KPM_DESCRIPTION("Audit and reject Magisk /sys/fs/selinux/access probes");
 
 #define MAGISK_POLICY_PATH "/.magisk/selinux/load"
 #define MAGISK_POLICY_REL_PATH ".magisk/selinux/load"
-#define STOCK_PRECOMPILED_POLICY "/odm/etc/selinux/precompiled_sepolicy"
 #define MAGISK_POLICY_MAX_SIZE (8 * 1024 * 1024)
 #define CLEAN_EVAL_SCOPE_SLOTS 8
 #define SELINUX_STATUS_SIZE 20
@@ -96,7 +95,6 @@ static int (*avc_has_perm_fn)(void *state, u32 ssid, u32 tsid, u16 tclass,
                               u32 requested, void *auditdata);
 static void (*security_cred_getsecid_fn)(const struct cred *cred, u32 *secid);
 static int (*security_policydb_len_fn)(void *state);
-static void *(*security_read_policy_fn)(void *state, void **data, size_t *len);
 static void *g_selinux_state;
 
 static bool g_selinux_ready;
@@ -509,7 +507,6 @@ static struct symbol_cache_entry g_symbol_cache[] = {
     SYMBOL_CACHE_ENTRY("avc_has_perm"),
     SYMBOL_CACHE_ENTRY("security_cred_getsecid"),
     SYMBOL_CACHE_ENTRY("security_policydb_len"),
-    SYMBOL_CACHE_ENTRY("security_read_policy"),
     SYMBOL_CACHE_ENTRY("flex_array_get"),
     SYMBOL_CACHE_ENTRY("avtab_search_node"),
     SYMBOL_CACHE_ENTRY("avtab_search_node_next"),
@@ -1952,18 +1949,12 @@ static const struct cred *fast_current_cred(void)
 
 static bool policy_avc_allowed(u32 requested)
 {
-    u32 ssid = 0;
-    const struct cred *cred;
-
-    if (!avc_has_perm_fn || !security_cred_getsecid_fn)
-        return false;
-    cred = fast_current_cred();
-    if (!cred)
-        return false;
-    security_cred_getsecid_fn(cred, &ssid);
-    return avc_has_perm_fn(NULL, ssid,
-                           SEL_SECINITSID_SECURITY, SEL_SECCLASS_SECURITY,
-                           requested, NULL) == 0;
+    /* On this kernel selinux_state is not exported; avc_has_perm() and
+     * security_policydb_len() dereference state->avc/state->ss and cannot be
+     * called with NULL.  Policy gates are only installed when g_selinux_state
+     * is resolved, so this path is unreachable at runtime. */
+    (void)requested;
+    return false;
 }
 
 static bool policy_mirror_serialize(void **out_buf, size_t *out_len)
@@ -1983,7 +1974,8 @@ static bool policy_mirror_serialize(void **out_buf, size_t *out_len)
     /* Linux 4.19 policydb_write()/put_entry() do not bound-check fp.len.
      * Use the live policy size as an upper bound before calling
      * policydb_write() on the clean policydb. */
-    need = security_policydb_len_fn ? security_policydb_len_fn(NULL) : 0;
+    need = (g_selinux_state && security_policydb_len_fn)
+        ? security_policydb_len_fn(g_selinux_state) : 0;
     if (need <= 0 || (size_t)need > MAGISK_POLICY_MAX_SIZE)
         return false;
 
@@ -2192,7 +2184,7 @@ static bool install_policy_gates(void)
         !vmalloc_fn || !vmalloc_user_fn || !vfree_fn ||
         !simple_read_from_buffer_fn || !arch_copy_from_user_fn_ptr ||
         !security_policydb_len_fn || !avc_has_perm_fn ||
-        !security_cred_getsecid_fn)
+        !security_cred_getsecid_fn || !g_selinux_state)
         return false;
 
     addr_read = (unsigned long)lookup_name_optional_suffix("sel_read_policy");
@@ -2285,11 +2277,9 @@ static long init(const char *args, const char *event, void *__user r)
     avc_has_perm_fn = (void *)lookup_name_optional_suffix("avc_has_perm");
     security_cred_getsecid_fn = (void *)lookup_name_optional_suffix("security_cred_getsecid");
     security_policydb_len_fn = (void *)lookup_name_optional_suffix("security_policydb_len");
-    security_read_policy_fn = (void *)lookup_name_optional_suffix("security_read_policy");
     log_symbol_addr("avc_has_perm", (void *)avc_has_perm_fn);
     log_symbol_addr("security_cred_getsecid", (void *)security_cred_getsecid_fn);
     log_symbol_addr("security_policydb_len", (void *)security_policydb_len_fn);
-    log_symbol_addr("security_read_policy", (void *)security_read_policy_fn);
     log_symbol_addr("policydb_write", (void *)policydb_write_fn);
     log_symbol_addr("vmalloc_user", (void *)vmalloc_user_fn);
     log_symbol_addr("simple_read_from_buffer", (void *)simple_read_from_buffer_fn);
@@ -2307,32 +2297,12 @@ static long init(const char *args, const char *event, void *__user r)
                 kver, g_selinux_state);
     /* Keep the clean policy snapshot available to redirect-capable hooks. */
     snapshot_clean_policy("module_init");
-    /* FolkPatch/APatch boot-time policy injection may not leave a clean
-     * /.magisk/selinux/load file.  Fall back to stock precompiled policy
-     * or the live kernel policy blob before the clean policydb is parsed. */
-    if (!READ_ONCE(g_clean_policy_blob)) {
-        if (snapshot_policy_file_path(STOCK_PRECOMPILED_POLICY,
-                                      "stock_precompiled", "module_init")) {
-            activate_clean_policy_blob("stock_precompiled");
-        } else if (security_read_policy_fn && vmalloc_fn && vfree_fn) {
-            void *live_data = NULL;
-            size_t live_len = 0;
-            if (security_read_policy_fn(NULL, &live_data, &live_len) == 0 &&
-                live_data && live_len > 0 && live_len <= MAGISK_POLICY_MAX_SIZE) {
-                WRITE_ONCE(g_clean_policy_blob, live_data);
-                WRITE_ONCE(g_clean_policy_len, live_len);
-                WRITE_ONCE(g_clean_policy_has_magisk,
-                           buffer_contains_magisk(live_data, live_len));
-                pr_info("[selinux_hook] CLEAN policy fallback captured from live policy len=%zu\n",
-                        live_len);
-                activate_clean_policy_blob("live_policy");
-            } else if (live_data) {
-                vfree_fn(live_data);
-            }
-        }
-    }
-    if (READ_ONCE(g_clean_policydb))
-        refresh_policy_mirror("module_init");
+    /* Only use the stock precompiled policy blob when no clean Magisk
+     * policy snapshot exists.  Never call security_read_policy(NULL, ...)
+     * on this kernel: it dereferences state->ss and panics immediately. */
+    if (!READ_ONCE(g_clean_policy_blob))
+        snapshot_policy_file_path("/odm/etc/selinux/precompiled_sepolicy",
+                                  "stock_precompiled", "module_init");
     if (!security_context_to_sid_fn)
         pr_warn("[selinux_hook] cannot find security_context_to_sid, procattr clean-policy redirect unavailable\n");
     if (!policydb_read_fn || !policydb_destroy_fn)
