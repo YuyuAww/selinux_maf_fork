@@ -1942,12 +1942,9 @@ static bool policy_avc_allowed(u32 requested)
 {
     u32 ssid = 0;
 
-    if (!avc_has_perm_fn || !g_selinux_state)
-        return true;
-    if (security_cred_getsecid_fn)
-        security_cred_getsecid_fn(get_task_cred(current), &ssid);
-    else
-        ssid = SEL_SECINITSID_SECURITY;
+    if (!avc_has_perm_fn || !g_selinux_state || !security_cred_getsecid_fn)
+        return false;
+    security_cred_getsecid_fn(get_task_cred(current), &ssid);
     return avc_has_perm_fn(g_selinux_state, ssid,
                            SEL_SECINITSID_SECURITY, SEL_SECCLASS_SECURITY,
                            requested, NULL) == 0;
@@ -2178,7 +2175,8 @@ static bool install_policy_gates(void)
         !policydb_read_fn || !policydb_write_fn ||
         !vmalloc_fn || !vmalloc_user_fn || !vfree_fn ||
         !simple_read_from_buffer_fn || !arch_copy_from_user_fn_ptr ||
-        !security_policydb_len_fn)
+        !security_policydb_len_fn || !avc_has_perm_fn ||
+        !security_cred_getsecid_fn || !g_selinux_state)
         return false;
 
     addr_read = (unsigned long)lookup_name_optional_suffix("sel_read_policy");
