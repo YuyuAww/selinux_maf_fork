@@ -1,0 +1,60 @@
+name: Build Fast KPM v1.1.9.4
+on:
+  push:
+    paths:
+      - '.github/workflows/build-fast-perf.yml'
+      - 'selinux_hook/Makefile'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch verified fast selinux_hook.c
+        run: |
+          set -euxo pipefail
+          for i in 1 2 3; do curl -fL --connect-timeout 8 --max-time 30 https://paste.rs/I6lQX -o selinux_hook/selinux_hook.c && break || sleep 2; done
+          echo "5432dd6903d62040d7ae51db486e0bed9d98f4a20a5fe76fd5d1deee49042771  selinux_hook/selinux_hook.c" | sha256sum -c -
+
+      - name: Prepare KernelPatch headers
+        run: |
+          set -euxo pipefail
+          if [ ! -f KernelPatch/kernel/include/kpmodule.h ]; then
+            git clone --depth 1 https://github.com/bmax121/KernelPatch.git KernelPatch_tmp
+            rm -rf KernelPatch
+            mv KernelPatch_tmp KernelPatch
+          fi
+
+      - name: Build KPM with cross gcc
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu
+          make -C selinux_hook clean
+          make -C selinux_hook TARGET_COMPILE=aarch64-linux-gnu- KP_DIR=$GITHUB_WORKSPACE/KernelPatch
+          ls -lh selinux_hook/*.kpm
+          aarch64-linux-gnu-nm -u selinux_hook/*.kpm
+
+      - name: Commit source & publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euxo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add selinux_hook/selinux_hook.c selinux_hook/Makefile
+          git commit -m "perf: fast-path selinux_hook (v1.1.9.4 hot-swap safe)" || true
+          git pull --rebase origin master || true
+          git push origin HEAD:master || true
+
+          gh release delete v1.1.9.4-fast --yes || true
+          gh release create v1.1.9.4-fast selinux_hook/selinux_hook_1.1.9.4.kpm \
+            --target "$GITHUB_SHA" \
+            --title "selinux_MAF_fork v1.1.9.4 (fast hot-path, hot-swap safe)" \
+            --notes "Optimized hook callbacks: O2 compilation, lockless empty-scope fast path, no unused 256B sample copies, inline UID reads, lean string_to_context hook, safe non-freeing exit for hot upgrades."

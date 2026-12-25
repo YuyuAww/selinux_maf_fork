@@ -1,4 +1,4 @@
-SELINUX_VERSION := 1.1.9.3
+SELINUX_VERSION := 1.1.9.4
 
 ifndef KP_DIR
     KP_DIR = ../KernelPatch
@@ -25,10 +25,11 @@ else ifdef NDK_PATH
     OBJCOPY := $(NDK_PATH)/llvm-objcopy
 endif
 
-CFLAGS = -Wall -O0 \
+CFLAGS = -Wall -O2 \
     -ffreestanding \
-    -fno-inline \
     -fno-builtin \
+    -fno-jump-tables \
+    -fno-tree-switch-conversion \
     -fno-strict-aliasing \
     -fno-PIC \
     -fno-pie \
@@ -58,8 +59,6 @@ endif
 %.o: %.c
 	${CC} $(CFLAGS) $(INCLUDE_FLAGS) -c -o $@ $<
 
-# Match KernelPatch's optimized clean-policy conversion path without changing
-# the hook object's compilation mode or callback code generation.
 selinux_policy.o: CFLAGS += -O2 -finline-functions
 
 .PHONY: clean
