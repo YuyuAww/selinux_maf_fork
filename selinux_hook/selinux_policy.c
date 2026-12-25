@@ -154,6 +154,54 @@ bool selinux_policy_backend_set(void *policydb)
     return true;
 }
 
+#define CLEAN_RETIRED_SIDTAB_SLOTS 4
+static void *g_retired_sidtabs[CLEAN_RETIRED_SIDTAB_SLOTS];
+static void *g_retired_sidtab_pdbs[CLEAN_RETIRED_SIDTAB_SLOTS];
+static int g_retired_sidtab_count;
+
+bool selinux_policy_backend_update(void *policydb)
+{
+    void *sidtab;
+    void *old_sidtab;
+    void *old_pdb;
+    int rc;
+
+    if (!policydb)
+        return false;
+    resolve_once();
+    if (!g_policydb_load_isids || !g_string_to_context_struct ||
+        !g_sidtab_context_to_sid || !g_vmalloc || !g_vfree)
+        return false;
+
+    sidtab = g_vmalloc(CLEAN_SIDTAB_ALLOC_SIZE);
+    if (!sidtab)
+        return false;
+    policy_memset(sidtab, 0, CLEAN_SIDTAB_ALLOC_SIZE);
+
+    rc = g_policydb_load_isids((struct policydb *)policydb, sidtab);
+    if (rc) {
+        if (g_sidtab_destroy)
+            g_sidtab_destroy(sidtab);
+        g_vfree(sidtab);
+        return false;
+    }
+
+    old_sidtab = g_clean_sidtab;
+    old_pdb = g_clean_policydb;
+    /* Retain old sidtab/policydb pair until unload; no inline free without RCU. */
+    if (old_sidtab && g_retired_sidtab_count < CLEAN_RETIRED_SIDTAB_SLOTS) {
+        g_retired_sidtabs[g_retired_sidtab_count] = old_sidtab;
+        g_retired_sidtab_pdbs[g_retired_sidtab_count] = old_pdb;
+        g_retired_sidtab_count++;
+    }
+    g_clean_sidtab = sidtab;
+    g_clean_policydb = policydb;
+    g_clean_context_ready = true;
+    pr_info("[selinux_hook] CLEAN context backend updated policydb=%px sidtab=%px\n",
+            g_clean_policydb, g_clean_sidtab);
+    return true;
+}
+
 bool selinux_policy_backend_ready(void)
 {
     return g_clean_context_ready;

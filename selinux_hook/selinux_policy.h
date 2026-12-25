@@ -10,6 +10,7 @@ unsigned long selinux_hook_lookup_symbol(const char *name);
 
 /* Build a sidtab for the already parsed clean policydb. */
 bool selinux_policy_backend_set(void *policydb);
+bool selinux_policy_backend_update(void *policydb);
 bool selinux_policy_backend_ready(void);
 
 /* Validate a context against the clean policy and return its clean SID. */

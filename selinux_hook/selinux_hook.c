@@ -32,8 +32,6 @@ KPM_LICENSE("GPL v3");
 KPM_AUTHOR("Admire, 741afb7");
 KPM_DESCRIPTION("Audit and reject Magisk /sys/fs/selinux/access probes");
 
-#define ACCESS_SAMPLE_MAX 256
-#define ACCESS_PROBE_SLOTS 32
 #define CLEAN_POLICYDB_ALLOC_SIZE 0x8000
 #define SELINUX_LEGACY_BLOB_QUERY_MAX VERSION(4, 15, 0)
 #define contains_case_literal(s, len, lit) contains_case_lit((s), (len), (lit), sizeof(lit) - 1)
@@ -46,6 +44,11 @@ KPM_DESCRIPTION("Audit and reject Magisk /sys/fs/selinux/access probes");
 #define SELINUX_STATUS_CLEAN_SEQUENCE 4
 #define SELINUX_STATUS_CLEAN_POLICYLOAD 1
 #define KP_AVD_CLEAN_SEQNO 1
+#define SEL_SECCLASS_SECURITY 1
+#define SEL_SECINITSID_SECURITY 2
+#define SEL_SECURITY__LOAD_POLICY 0x10u
+#define SEL_SECURITY__READ_POLICY 0x800u
+#define ARRAY_SIZE(arr) (sizeof(arr) / sizeof((arr)[0]))
 #define NEWLINE_PROCATTR_WORK_BYTES 44
 #define selinux_hook_dbg(fmt, ...) pr_info(fmt, ##__VA_ARGS__)
 
@@ -59,7 +62,6 @@ static void *g_funcs[24];
 static void *g_hook_befores[24];
 static void *g_hook_afters[24];
 static int g_hooks;
-static long (*copy_from_kernel_nofault_fn)(void *dst, const void *src, size_t size);
 static int (*security_load_policy_fn)(void *data, size_t len, struct selinux_load_state *load_state);
 static int (*security_context_to_sid_fn)(const char *scontext, u32 scontext_len, u32 *out_sid, gfp_t gfp);
 static int (*security_context_to_sid_compat_fn)(void *state, const char *scontext, u32 scontext_len,
@@ -89,12 +91,15 @@ static ssize_t (*simple_read_from_buffer_fn)(char __user *buf, size_t count,
                                              size_t available);
 typedef unsigned long (*arch_copy_from_user_fn)(void *dst, const void __user *src, unsigned long n);
 static arch_copy_from_user_fn arch_copy_from_user_fn_ptr;
+static int (*avc_has_perm_fn)(void *state, u32 ssid, u32 tsid, u16 tclass,
+                              u32 requested, void *auditdata);
+static void (*security_cred_getsecid_fn)(const struct cred *cred, u32 *secid);
+static int (*security_policydb_len_fn)(void *state);
 static void *g_selinux_state;
 
 static bool g_selinux_ready;
 static bool g_dirty_policy_seen;
 static void *g_first_policydb;
-static u32 g_clean_access_count;
 static void *g_clean_policy_blob;
 static size_t g_clean_policy_len;
 static bool g_clean_policy_has_magisk;
@@ -106,18 +111,13 @@ static bool g_policy_capture_in_progress;
 static void *g_policy_mirror_blob;
 static size_t g_policy_mirror_len;
 static bool g_policy_mirror_ready;
+static bool g_policy_read_gate_ok;
+static bool g_policy_load_gate_ok;
 static void *g_policy_mirror_pdb;
 static void *g_retired_policydbs[4];
 static int g_retired_policydb_count;
 static void *g_retired_mirror_blobs[4];
 static int g_retired_mirror_count;
-
-struct access_probe {
-    u32 id;
-    uid_t uid;
-    const char *node;
-    char query[ACCESS_SAMPLE_MAX];
-};
 
 struct clean_eval_scope {
     void *task;
@@ -125,7 +125,6 @@ struct clean_eval_scope {
     u32 inode_depth;
 };
 
-static struct access_probe g_probes[ACCESS_PROBE_SLOTS];
 static struct clean_eval_scope g_clean_eval_scopes[CLEAN_EVAL_SCOPE_SLOTS];
 static unsigned char g_clean_status_bytes[SELINUX_STATUS_SIZE];
 static void *g_fake_status_page;
@@ -505,6 +504,9 @@ static struct symbol_cache_entry g_symbol_cache[] = {
     SYMBOL_CACHE_ENTRY("__arch_copy_from_user"),
     SYMBOL_CACHE_ENTRY("sel_read_policy"),
     SYMBOL_CACHE_ENTRY("sel_write_load"),
+    SYMBOL_CACHE_ENTRY("avc_has_perm"),
+    SYMBOL_CACHE_ENTRY("security_cred_getsecid"),
+    SYMBOL_CACHE_ENTRY("security_policydb_len"),
     SYMBOL_CACHE_ENTRY("flex_array_get"),
     SYMBOL_CACHE_ENTRY("avtab_search_node"),
     SYMBOL_CACHE_ENTRY("avtab_search_node_next"),
@@ -1069,24 +1071,24 @@ static bool finish_deferred_policy_capture(hook_fargs4_t *a, const char *stage,
 
 static void before_security_load_policy(hook_fargs4_t *a, void *u)
 {
-    if (READ_ONCE(g_clean_policy_blob) || g_policy_capture_in_progress)
+    if (READ_ONCE(g_clean_policy_blob) || READ_ONCE(g_policy_capture_in_progress))
         return;
 
-    g_policy_capture_in_progress = true;
+    WRITE_ONCE(g_policy_capture_in_progress, true);
     finish_deferred_policy_capture(a, "before_security_load_policy", false);
-    g_policy_capture_in_progress = false;
+    WRITE_ONCE(g_policy_capture_in_progress, false);
 }
 
 static void after_security_load_policy(hook_fargs4_t *a, void *u)
 {
-    if (READ_ONCE(g_clean_policy_blob) || g_policy_capture_in_progress)
+    if (READ_ONCE(g_clean_policy_blob) || READ_ONCE(g_policy_capture_in_progress))
         return;
     if (a && (long)a->ret)
         return;
 
-    g_policy_capture_in_progress = true;
+    WRITE_ONCE(g_policy_capture_in_progress, true);
     finish_deferred_policy_capture(a, "after_security_load_policy", true);
-    g_policy_capture_in_progress = false;
+    WRITE_ONCE(g_policy_capture_in_progress, false);
 }
 
 static bool contains_magisk(const char *s, size_t len)
@@ -1112,58 +1114,6 @@ static bool contains_case_lit(const char *s, size_t len, const char *lit, size_t
     }
 
     return false;
-}
-
-static size_t sanitize_query_sample(char *dst, size_t size)
-{
-    size_t i;
-
-    if (!dst)
-        return 0;
-
-    for (i = 0; i < size && i < ACCESS_SAMPLE_MAX - 1; i++) {
-        char c = dst[i];
-
-        if (!c)
-            break;
-        if (c == '\n' || c == '\r' || c == '\t')
-            c = ' ';
-        dst[i] = c;
-    }
-
-    dst[i] = '\0';
-    return i;
-}
-
-static size_t copy_query_sample(char *dst, const char *src, size_t size)
-{
-    size_t limit;
-    long copied;
-
-    if (!dst || !src)
-        return 0;
-
-    limit = size;
-    if (!limit || limit > ACCESS_SAMPLE_MAX - 1)
-        limit = ACCESS_SAMPLE_MAX - 1;
-
-    dst[0] = '\0';
-
-    if (copy_from_kernel_nofault_fn &&
-        copy_from_kernel_nofault_fn(dst, src, limit) == 0) {
-        dst[limit] = '\0';
-        return sanitize_query_sample(dst, limit);
-    }
-
-    copied = compat_strncpy_from_user(dst, (const char __user *)src, limit + 1);
-    if (copied <= 0) {
-        dst[0] = '\0';
-        return 0;
-    }
-
-    if ((size_t)copied > limit)
-        copied = limit;
-    return sanitize_query_sample(dst, (size_t)copied);
 }
 
 static bool enter_clean_eval_scope(void)
@@ -1579,7 +1529,6 @@ static void uninstall_inline_hooks(void)
 static void account_newline_procattr_payload(const char *value, size_t size)
 {
     u32 checksum = 0;
-    volatile u32 sink;
     size_t i;
 
     for (i = 0; i < NEWLINE_PROCATTR_WORK_BYTES; i++) {
@@ -1587,7 +1536,7 @@ static void account_newline_procattr_payload(const char *value, size_t size)
 
         checksum = (checksum << 5) - checksum + byte;
     }
-    sink = checksum;
+    (void)checksum;
 }
 
 /* Hook: selinux_setprocattr(name, value, size) clean-policy wrapper */
@@ -1985,20 +1934,31 @@ static bool install_context_to_sid_hook(void)
 /*
  * Borrowed /policy mirror and /load absorption (from SELinux_hide_Ind / se_qi),
  * adapted for 4.19 KPM without D-segment data-symbol or BTF dependencies.
- *
- * Privileged readers (uid < 10000) of /sys/fs/selinux/policy receive a
- * serialized copy of the clean policydb; privileged /load writers have their
- * blob parsed into a new clean policydb and never touch the live policy.
- * Unprivileged callers (uid >= 10000) pass straight through to the native
- * kernel handlers.  Retired policydbs stay in a bounded slot array until
- * unload: on 4.19 avc_ss_reset() -> synchronize_net() can deadlock an RCU
- * read-side hook, so no inline free / AVC flush is performed here.
+ * Retired policydbs/mirrors stay in bounded slot arrays until unload: on 4.19
+ * avc_ss_reset() -> synchronize_net() can deadlock an RCU read-side hook, so
+ * no inline free / AVC flush is performed here.
  */
+static bool policy_avc_allowed(u32 requested)
+{
+    u32 ssid = 0;
+
+    if (!avc_has_perm_fn || !g_selinux_state)
+        return true;
+    if (security_cred_getsecid_fn)
+        security_cred_getsecid_fn(get_task_cred(current), &ssid);
+    else
+        ssid = SEL_SECINITSID_SECURITY;
+    return avc_has_perm_fn(g_selinux_state, ssid,
+                           SEL_SECINITSID_SECURITY, SEL_SECCLASS_SECURITY,
+                           requested, NULL) == 0;
+}
+
 static bool policy_mirror_serialize(void **out_buf, size_t *out_len)
 {
     struct policy_file fp;
     void *buf;
     int rc;
+    int need;
 
     *out_buf = NULL;
     *out_len = 0;
@@ -2007,25 +1967,29 @@ static bool policy_mirror_serialize(void **out_buf, size_t *out_len)
     if (!READ_ONCE(g_clean_policydb))
         return false;
 
-    buf = vmalloc_user_fn(MAGISK_POLICY_MAX_SIZE);
+    /* Linux 4.19 policydb_write()/put_entry() do not bound-check fp.len.
+     * Use the live policy size as an upper bound before calling
+     * policydb_write() on the clean policydb. */
+    need = security_policydb_len_fn ? security_policydb_len_fn(g_selinux_state) : 0;
+    if (need <= 0 || (size_t)need > MAGISK_POLICY_MAX_SIZE)
+        return false;
+
+    buf = vmalloc_user_fn((unsigned long)need);
     if (!buf)
         return false;
 
     fp.data = (char *)buf;
-    fp.len = MAGISK_POLICY_MAX_SIZE;
+    fp.len = (size_t)need;
     rc = policydb_write_fn(READ_ONCE(g_clean_policydb), &fp);
-    if (rc) {
-        pr_warn("[selinux_hook] mirror serialize failed rc=%d\n", rc);
+    if (rc || fp.len > (size_t)need) {
+        pr_warn("[selinux_hook] mirror serialize failed rc=%d need=%d left=%zu\\n",
+                rc, need, fp.len);
         vfree_fn(buf);
         return false;
     }
 
     *out_buf = buf;
-    *out_len = MAGISK_POLICY_MAX_SIZE - (size_t)fp.len;
-    if (*out_len > MAGISK_POLICY_MAX_SIZE) {
-        vfree_fn(buf);
-        return false;
-    }
+    *out_len = (size_t)need - (size_t)fp.len;
     return true;
 }
 
@@ -2036,37 +2000,31 @@ static bool refresh_policy_mirror(const char *reason)
     void *old_buf;
     int i;
 
-    if (g_policy_capture_in_progress)
+    if (READ_ONCE(g_policy_capture_in_progress))
         return false;
     if (g_policy_mirror_ready && g_policy_mirror_pdb == READ_ONCE(g_clean_policydb))
         return true;
 
-    g_policy_capture_in_progress = true;
+    WRITE_ONCE(g_policy_capture_in_progress, true);
     if (policy_mirror_serialize(&buf, &len)) {
         old_buf = READ_ONCE(g_policy_mirror_blob);
         WRITE_ONCE(g_policy_mirror_blob, buf);
         WRITE_ONCE(g_policy_mirror_len, len);
         WRITE_ONCE(g_policy_mirror_ready, true);
         WRITE_ONCE(g_policy_mirror_pdb, READ_ONCE(g_clean_policydb));
-        /* Keep former mirror buffers alive until unload: a concurrent
+        /* Retain former mirror buffers until unload; a concurrent
          * simple_read_from_buffer() may still hold a pointer to one. */
-        if (old_buf) {
+        if (old_buf && g_retired_mirror_count < ARRAY_SIZE(g_retired_mirror_blobs)) {
             for (i = 0; i < ARRAY_SIZE(g_retired_mirror_blobs); i++)
                 if (g_retired_mirror_blobs[i] == old_buf)
                     break;
-            if (i == ARRAY_SIZE(g_retired_mirror_blobs)) {
-                if (vfree_fn)
-                    vfree_fn(old_buf);
-            } else if (g_retired_mirror_count < ARRAY_SIZE(g_retired_mirror_blobs)) {
+            if (i == ARRAY_SIZE(g_retired_mirror_blobs))
                 g_retired_mirror_blobs[g_retired_mirror_count++] = old_buf;
-            } else if (vfree_fn) {
-                vfree_fn(old_buf);
-            }
         }
-        pr_info("[selinux_hook] policy mirror refreshed reason=%s len=%zu\n",
+        pr_info("[selinux_hook] policy mirror refreshed reason=%s len=%zu\\n",
                 reason ?: "(null)", len);
     }
-    g_policy_capture_in_progress = false;
+    WRITE_ONCE(g_policy_capture_in_progress, false);
     return READ_ONCE(g_policy_mirror_ready);
 }
 
@@ -2080,19 +2038,8 @@ static void retire_clean_policydb(void *old_policydb)
         if (g_retired_policydbs[i] == old_policydb)
             return;
     }
-    if (g_retired_policydb_count >= ARRAY_SIZE(g_retired_policydbs)) {
-        int oldest = 0;
-
-        for (i = 1; i < ARRAY_SIZE(g_retired_policydbs); i++)
-            if (g_retired_policydbs[i] < g_retired_policydbs[oldest])
-                oldest = i;
-        if (policydb_destroy_fn)
-            policydb_destroy_fn(g_retired_policydbs[oldest]);
-        if (vfree_fn)
-            vfree_fn(g_retired_policydbs[oldest]);
-        g_retired_policydbs[oldest] = old_policydb;
+    if (g_retired_policydb_count >= ARRAY_SIZE(g_retired_policydbs))
         return;
-    }
     g_retired_policydbs[g_retired_policydb_count++] = old_policydb;
 }
 
@@ -2101,6 +2048,7 @@ static void absorb_policy_blob(const char *buf, size_t count, const char *reason
     struct policy_file fp;
     struct policydb *new_pdb;
     void *old_pdb;
+    void *old_blob;
     int rc;
 
     if (!buf || !count || count > MAGISK_POLICY_MAX_SIZE ||
@@ -2109,7 +2057,7 @@ static void absorb_policy_blob(const char *buf, size_t count, const char *reason
 
     new_pdb = (struct policydb *)vmalloc_fn(CLEAN_POLICYDB_ALLOC_SIZE);
     if (!new_pdb) {
-        pr_warn("[selinux_hook] /load absorb alloc failed reason=%s\n",
+        pr_warn("[selinux_hook] /load absorb alloc failed reason=%s\\n",
                 reason ?: "(null)");
         return;
     }
@@ -2119,7 +2067,7 @@ static void absorb_policy_blob(const char *buf, size_t count, const char *reason
     fp.len = count;
     rc = policydb_read_fn(new_pdb, &fp);
     if (rc) {
-        pr_warn("[selinux_hook] /load absorb policydb_read failed rc=%d len=%zu\n",
+        pr_warn("[selinux_hook] /load absorb policydb_read failed rc=%d len=%zu\\n",
                 rc, count);
         policydb_destroy_fn(new_pdb);
         vfree_fn(new_pdb);
@@ -2127,11 +2075,18 @@ static void absorb_policy_blob(const char *buf, size_t count, const char *reason
     }
 
     old_pdb = READ_ONCE(g_clean_policydb);
+    old_blob = READ_ONCE(g_clean_policy_blob);
     WRITE_ONCE(g_clean_policydb, new_pdb);
     WRITE_ONCE(g_clean_policydb_direct, true);
+    WRITE_ONCE(g_clean_policy_blob, (void *)buf);
+    WRITE_ONCE(g_clean_policy_len, count);
+    WRITE_ONCE(g_clean_policy_has_magisk, buffer_contains_magisk(buf, count));
     retire_clean_policydb(old_pdb);
+    if (old_blob && old_blob != buf && vfree_fn)
+        vfree_fn(old_blob);
+    selinux_policy_backend_update(new_pdb);
     refresh_policy_mirror("sel_write_load");
-    pr_info("[selinux_hook] /load absorbed reason=%s len=%zu mirror=%zu\n",
+    pr_info("[selinux_hook] /load absorbed reason=%s len=%zu mirror=%zu\\n",
             reason ?: "(null)", count, READ_ONCE(g_policy_mirror_len));
 }
 
@@ -2145,12 +2100,23 @@ static void before_sel_read_policy(hook_fargs4_t *a, void *u)
     (void)u;
     if (should_bypass_clean_filter(fast_current_uid()))
         return;
-    if (!simple_read_from_buffer_fn || !READ_ONCE(g_policy_mirror_ready))
+    if (!READ_ONCE(g_policy_read_gate_ok) ||
+        !simple_read_from_buffer_fn || !READ_ONCE(g_policy_mirror_ready)) {
+        a->ret = (uint64_t)(long)-EACCES;
+        a->skip_origin = 1;
         return;
-    if (!refresh_policy_mirror("sel_read_policy"))
+    }
+    if (!policy_avc_allowed(SEL_SECURITY__READ_POLICY)) {
+        a->ret = (uint64_t)(long)-EACCES;
+        a->skip_origin = 1;
         return;
-    if (!READ_ONCE(g_policy_mirror_blob))
+    }
+    if (!refresh_policy_mirror("sel_read_policy") ||
+        !READ_ONCE(g_policy_mirror_blob)) {
+        a->ret = (uint64_t)(long)-EACCES;
+        a->skip_origin = 1;
         return;
+    }
 
     a->ret = (uint64_t)simple_read_from_buffer_fn(
         buf, count, ppos, READ_ONCE(g_policy_mirror_blob),
@@ -2168,13 +2134,29 @@ static void before_sel_write_load(hook_fargs4_t *a, void *u)
     (void)u;
     if (should_bypass_clean_filter(fast_current_uid()))
         return;
-    if (!arch_copy_from_user_fn_ptr || !vmalloc_fn || !vfree_fn ||
-        !count || count > MAGISK_POLICY_MAX_SIZE || (long)a->arg3 != 0)
+    if (!READ_ONCE(g_policy_load_gate_ok)) {
+        a->ret = (uint64_t)(long)-EACCES;
+        a->skip_origin = 1;
         return;
+    }
+    if (!policy_avc_allowed(SEL_SECURITY__LOAD_POLICY)) {
+        a->ret = (uint64_t)(long)-EACCES;
+        a->skip_origin = 1;
+        return;
+    }
+    if (!arch_copy_from_user_fn_ptr || !vmalloc_fn || !vfree_fn ||
+        !count || count > MAGISK_POLICY_MAX_SIZE || (long)a->arg3 != 0) {
+        a->ret = (uint64_t)(long)(count > MAGISK_POLICY_MAX_SIZE ? -EFBIG : -EINVAL);
+        a->skip_origin = 1;
+        return;
+    }
 
     data = vmalloc_fn((unsigned long)count);
-    if (!data)
+    if (!data) {
+        a->ret = (uint64_t)(long)-ENOMEM;
+        a->skip_origin = 1;
         return;
+    }
     if (arch_copy_from_user_fn_ptr(data, ubuf, (unsigned long)count) == 0) {
         absorb_policy_blob((const char *)data, count, "sel_write_load");
         vfree_fn(data);
@@ -2183,6 +2165,8 @@ static void before_sel_write_load(hook_fargs4_t *a, void *u)
         return;
     }
     vfree_fn(data);
+    a->ret = (uint64_t)(long)-EFAULT;
+    a->skip_origin = 1;
 }
 
 static bool install_policy_gates(void)
@@ -2193,7 +2177,8 @@ static bool install_policy_gates(void)
     if (!clean_policydb_redirect_supported() ||
         !policydb_read_fn || !policydb_write_fn ||
         !vmalloc_fn || !vmalloc_user_fn || !vfree_fn ||
-        !simple_read_from_buffer_fn || !arch_copy_from_user_fn_ptr)
+        !simple_read_from_buffer_fn || !arch_copy_from_user_fn_ptr ||
+        !security_policydb_len_fn)
         return false;
 
     addr_read = (unsigned long)lookup_name_optional_suffix("sel_read_policy");
@@ -2205,21 +2190,25 @@ static bool install_policy_gates(void)
         err = hook_wrap((void *)addr_read, 4, before_sel_read_policy, NULL, NULL);
         if (err == HOOK_NO_ERR) {
             record_inline_hook((void *)addr_read, before_sel_read_policy, NULL);
-            pr_info("[selinux_hook] /policy read gate installed @ %lx\n", addr_read);
+            WRITE_ONCE(g_policy_read_gate_ok, true);
+            pr_info("[selinux_hook] /policy read gate installed @ %lx\\n", addr_read);
         } else {
-            pr_warn("[selinux_hook] /policy read gate hook failed err=%d\n", (int)err);
+            pr_warn("[selinux_hook] /policy read gate hook failed err=%d\\n", (int)err);
         }
     }
     if (addr_load && g_hooks < (int)(sizeof(g_funcs) / sizeof(g_funcs[0]))) {
         err = hook_wrap((void *)addr_load, 4, before_sel_write_load, NULL, NULL);
         if (err == HOOK_NO_ERR) {
             record_inline_hook((void *)addr_load, before_sel_write_load, NULL);
-            pr_info("[selinux_hook] /load gate installed @ %lx\n", addr_load);
+            WRITE_ONCE(g_policy_load_gate_ok, true);
+            pr_info("[selinux_hook] /load gate installed @ %lx\\n", addr_load);
         } else {
-            pr_warn("[selinux_hook] /load gate hook failed err=%d\n", (int)err);
+            pr_warn("[selinux_hook] /load gate hook failed err=%d\\n", (int)err);
         }
     }
-    return READ_ONCE(g_policy_mirror_ready);
+    return READ_ONCE(g_policy_mirror_ready) &&
+           READ_ONCE(g_policy_read_gate_ok) &&
+           READ_ONCE(g_policy_load_gate_ok);
 }
 
 static long init(const char *args, const char *event, void *__user r)
@@ -2256,9 +2245,6 @@ static long init(const char *args, const char *event, void *__user r)
         pr_warn("[selinux_hook] raw_spin_lock/unlock unresolved: lock=%px unlock=%px; scope/cache lock will be a no-op\n",
                 g_raw_spin_lock_fn, g_raw_spin_unlock_fn);
 
-    copy_from_kernel_nofault_fn = (void *)lookup_name_optional_suffix("copy_from_kernel_nofault");
-    if (!copy_from_kernel_nofault_fn)
-        copy_from_kernel_nofault_fn = (void *)lookup_name_optional_suffix("probe_kernel_read");
     vmalloc_fn = (void *)lookup_name_optional_suffix("vmalloc");
     if (!vmalloc_fn)
         vmalloc_fn = (void *)lookup_name_optional_suffix("vmalloc_noprof");
@@ -2282,6 +2268,12 @@ static long init(const char *args, const char *event, void *__user r)
     simple_read_from_buffer_fn = (void *)lookup_name_optional_suffix("simple_read_from_buffer");
     arch_copy_from_user_fn_ptr =
         (arch_copy_from_user_fn)lookup_name_optional_suffix("__arch_copy_from_user");
+    avc_has_perm_fn = (void *)lookup_name_optional_suffix("avc_has_perm");
+    security_cred_getsecid_fn = (void *)lookup_name_optional_suffix("security_cred_getsecid");
+    security_policydb_len_fn = (void *)lookup_name_optional_suffix("security_policydb_len");
+    log_symbol_addr("avc_has_perm", (void *)avc_has_perm_fn);
+    log_symbol_addr("security_cred_getsecid", (void *)security_cred_getsecid_fn);
+    log_symbol_addr("security_policydb_len", (void *)security_policydb_len_fn);
     log_symbol_addr("policydb_write", (void *)policydb_write_fn);
     log_symbol_addr("vmalloc_user", (void *)vmalloc_user_fn);
     log_symbol_addr("simple_read_from_buffer", (void *)simple_read_from_buffer_fn);
@@ -2430,7 +2422,7 @@ static long exit_(void *__user r)
      */
     WRITE_ONCE(g_status_page_redirect_hooked, false);
 
-    g_policy_capture_in_progress = false;
+    WRITE_ONCE(g_policy_capture_in_progress, false);
 
     (void)vfree_fn;
 
@@ -2443,10 +2435,12 @@ static sel_hook_state_t module_get_working_mode(void) // Used to identify the wo
     bool redirect_supported = clean_policydb_redirect_supported();
     bool has_clean_policydb = READ_ONCE(g_clean_policydb) != NULL;
     bool has_mirror = READ_ONCE(g_policy_mirror_ready);
+    bool gates_ok = READ_ONCE(g_policy_read_gate_ok) &&
+                    READ_ONCE(g_policy_load_gate_ok);
 
     if (!redirect_supported)
         return SEL_HOOK_STATE_UNSUPORRT;
-    if (!has_clean_policydb || !has_mirror)
+    if (!has_clean_policydb || !has_mirror || !gates_ok)
         return SEL_HOOK_STATE_POLICYDB_REQ;
     return SEL_HOOK_STATE_NORMAL;
 }
