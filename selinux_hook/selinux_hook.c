@@ -1938,13 +1938,26 @@ static bool install_context_to_sid_hook(void)
  * avc_ss_reset() -> synchronize_net() can deadlock an RCU read-side hook, so
  * no inline free / AVC flush is performed here.
  */
+static const struct cred *fast_current_cred(void)
+{
+    int co = g_uid_cred_off;
+
+    if (co >= 0)
+        return *(const struct cred * const *)((const char *)current + co);
+    return NULL;
+}
+
 static bool policy_avc_allowed(u32 requested)
 {
     u32 ssid = 0;
+    const struct cred *cred;
 
     if (!avc_has_perm_fn || !g_selinux_state || !security_cred_getsecid_fn)
         return false;
-    security_cred_getsecid_fn(get_task_cred(current), &ssid);
+    cred = fast_current_cred();
+    if (!cred)
+        return false;
+    security_cred_getsecid_fn(cred, &ssid);
     return avc_has_perm_fn(g_selinux_state, ssid,
                            SEL_SECINITSID_SECURITY, SEL_SECCLASS_SECURITY,
                            requested, NULL) == 0;
