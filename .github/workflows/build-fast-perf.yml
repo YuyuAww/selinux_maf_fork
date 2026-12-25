@@ -34,7 +34,7 @@ jobs:
           make -C selinux_hook TARGET_COMPILE=aarch64-linux-gnu- KP_DIR=$GITHUB_WORKSPACE/KernelPatch
           ls -lh selinux_hook/*.kpm
           aarch64-linux-gnu-nm -u selinux_hook/*.kpm
-          strings selinux_hook/selinux_hook_1.1.9.5.kpm | grep -E '^version=1\.1\.9\.5$'
+          strings selinux_hook/selinux_hook_1.1.9.4.kpm | grep -E '^version=1\.1\.9\.4$'
 
       - name: Publish Release
         env:
@@ -42,10 +42,10 @@ jobs:
         run: |
           set -euxo pipefail
           if gh release view v1.1.9.5-fast >/dev/null 2>&1; then
-            gh release upload v1.1.9.5-fast selinux_hook/selinux_hook_1.1.9.5.kpm --clobber
+            gh release upload v1.1.9.5-fast selinux_hook/selinux_hook_1.1.9.4.kpm --clobber
           else
-            gh release create v1.1.9.5-fast selinux_hook/selinux_hook_1.1.9.5.kpm \
+            gh release create v1.1.9.5-fast selinux_hook/selinux_hook_1.1.9.4.kpm \
               --target "$GITHUB_SHA" \
-              --title "selinux_MAF_fork v1.1.9.5 (fast hot-path, hot-swap safe)" \
-              --notes "Clean-policy /policy mirror, /load absorption gates, 4.19-safe retired policydb handling, mirrored status reporting."
+              --title "selinux_MAF_fork v1.1.9.5 (1.1.9.4 source baseline)" \
+              --notes "Workflow restored to build the working 1.1.9.4 source baseline."
           fi
