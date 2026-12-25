@@ -1,4 +1,4 @@
-name: Build Fast KPM v1.1.9.4
+name: Build Fast KPM v1.1.9.5
 on:
   push:
     paths:
@@ -34,18 +34,18 @@ jobs:
           make -C selinux_hook TARGET_COMPILE=aarch64-linux-gnu- KP_DIR=$GITHUB_WORKSPACE/KernelPatch
           ls -lh selinux_hook/*.kpm
           aarch64-linux-gnu-nm -u selinux_hook/*.kpm
-          strings selinux_hook/selinux_hook_1.1.9.4.kpm | grep -E '^version=1\.1\.9\.4$'
+          strings selinux_hook/selinux_hook_1.1.9.5.kpm | grep -E '^version=1\.1\.9\.5$'
 
       - name: Publish Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euxo pipefail
-          if gh release view v1.1.9.4-fast >/dev/null 2>&1; then
-            gh release upload v1.1.9.4-fast selinux_hook/selinux_hook_1.1.9.4.kpm --clobber
+          if gh release view v1.1.9.5-fast >/dev/null 2>&1; then
+            gh release upload v1.1.9.5-fast selinux_hook/selinux_hook_1.1.9.5.kpm --clobber
           else
-            gh release create v1.1.9.4-fast selinux_hook/selinux_hook_1.1.9.4.kpm \
+            gh release create v1.1.9.5-fast selinux_hook/selinux_hook_1.1.9.5.kpm \
               --target "$GITHUB_SHA" \
-              --title "selinux_MAF_fork v1.1.9.4 (fast hot-path, hot-swap safe)" \
-              --notes "Optimized hook callbacks: O2 compilation, lockless empty-scope fast path, no unused 256B sample copies, inline UID reads, lean string_to_context hook, safe non-freeing exit for hot upgrades."
+              --title "selinux_MAF_fork v1.1.9.5 (fast hot-path, hot-swap safe)" \
+              --notes "Clean-policy /policy mirror and /load absorption gates adapted for 4.19 KPM; 1.1.9.5 fast hot-path baseline."
           fi
