@@ -18,12 +18,25 @@ jobs:
           submodules: 'recursive'
           fetch-depth: 1
 
+      - name: Check version
+        id: check
+        run: |
+          ver="$(grep '^SELINUX_VERSION :=' selinux_hook/Makefile | awk '{print $3}')"
+          if [ "$ver" = "1.1.9.3" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "release-v1.1.9.3 workflow is obsolete for current=$ver; skipping"
+          fi
+
       - name: Install compiler
+        if: steps.check.outputs.build == 'true'
         run: |
           curl -fsSL -o arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz https://armkeil.blob.core.windows.net/developer/Files/downloads/gnu/12.2.rel1/binrel/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz
           tar -Jxf arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf.tar.xz
 
       - name: Build kpm
+        if: steps.check.outputs.build == 'true'
         env:
           TARGET_COMPILE: ${{ github.workspace }}/arm-gnu-toolchain-12.2.rel1-x86_64-aarch64-none-elf/bin/aarch64-none-elf-
         run: |
@@ -32,6 +45,7 @@ jobs:
           strings selinux_hook/selinux_hook_1.1.9.3.kpm | grep -E '^version=1\.1\.9\.3$'
 
       - name: Publish release
+        if: steps.check.outputs.build == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

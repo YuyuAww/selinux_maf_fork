@@ -18,6 +18,11 @@ jobs:
 
       - name: Apply patch and commit source
         run: |
+          ver="$(grep '^SELINUX_VERSION :=' selinux_hook/Makefile | awk '{print $3}')"
+          if [ "$ver" != "1.1.9.2" ]; then
+            echo "netlink-clean-eval.patch only applies to 1.1.9.2; current=$ver, skipping obsolete patch"
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if git apply --check --reverse netlink-clean-eval.patch 2>/dev/null; then

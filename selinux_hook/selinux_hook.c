@@ -1797,7 +1797,7 @@ static bool install_inode_setxattr_hook(void)
 static void before_selinux_netlink_send(hook_fargs2_t *a, void *u)
 {
     a->local.data0 = 0;
-    if (should_bypass_clean_filter(current_uid()))
+    if (should_bypass_clean_filter(fast_current_uid()))
         return;
     if (enter_clean_eval_scope())
         a->local.data0 = 1;
@@ -1812,7 +1812,7 @@ static void after_selinux_netlink_send(hook_fargs2_t *a, void *u)
 static void before_selinux_secctx_to_secid(hook_fargs3_t *a, void *u)
 {
     a->local.data0 = 0;
-    if (should_bypass_clean_filter(current_uid()))
+    if (should_bypass_clean_filter(fast_current_uid()))
         return;
     if (enter_clean_eval_scope())
         a->local.data0 = 1;
