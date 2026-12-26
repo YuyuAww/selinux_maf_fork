@@ -30,7 +30,7 @@
 extern unsigned long kallsyms_lookup_name_by_suffix(const char *name);
 
 KPM_NAME("selinux_MAF_fork");
-KPM_VERSION("1.1.9.7");
+KPM_VERSION("1.1.9.8");
 KPM_LICENSE("GPL v3");
 KPM_AUTHOR("Admire, 741afb7");
 KPM_DESCRIPTION("Audit and reject Magisk /sys/fs/selinux/access probes");
@@ -46,7 +46,7 @@ KPM_DESCRIPTION("Audit and reject Magisk /sys/fs/selinux/access probes");
 #define SELINUX_STATUS_SIZE 20
 #define SELINUX_STATUS_CLEAN_SEQUENCE 4
 #define SELINUX_STATUS_CLEAN_POLICYLOAD 1
-#define KP_AVD_CLEAN_SEQNO 1
+#define KP_AVD_CLEAN_SEQNO 0
 #define SEL_SECCLASS_SECURITY 1
 #define SEL_SECINITSID_SECURITY 2
 #define SEL_SECURITY__LOAD_POLICY 0x10u
@@ -791,12 +791,14 @@ static bool selinux_state_layout_ok(const void *candidate)
 
     /* 4.19 struct selinux_state: bool disabled, enforcing, checkreqprot,
      * initialized, policycap[__POLICYDB_CAPABILITY_MAX == 6] -> 10 bytes,
-     * padded to 16; then struct selinux_avc *avc and struct selinux_ss *ss. */
+     * padded to 16; then struct selinux_avc *avc and struct selinux_ss *ss.
+     * `initialized` is still false during the first security_load_policy()
+     * call (it is set at the end of that function), so it is not checked. */
     if (!p || ((unsigned long)p >> 48) != 0xffffull)
         return false;
     avc = *(const unsigned long *)(p + 16);
     ss = *(const unsigned long *)(p + 24);
-    return p[0] == 0 && p[1] == 1 && p[2] == 0 && p[3] == 1 &&
+    return p[0] == 0 && p[1] == 1 && p[2] == 0 &&
            (avc >> 48) == 0xffffull && (ss >> 48) == 0xffffull;
 }
 
@@ -1463,22 +1465,30 @@ static void before_policydb_arg0(hook_fargs6_t *a, void *u)
 }
 
 /* Hook: /sys/fs/selinux/access write handler */
+static u64 g_avd_patch_calls;
+static u64 g_avd_patch_ok;
+
 static void before_sel_write_access(hook_fargs4_t *a, void *u)
 {
     uid_t uid;
     (void)u;
 
-    a->local.data0 = 0;
-    a->local.data1 = 1; /* access query: patch seqno in after callback */
+    a->local.data0 = 0; /* patch the response seqno in the after callback */
+    a->local.data1 = 1; /* access query (not a context conversion) */
+    a->local.data3 = 0;
 
     uid = fast_current_uid();
     if (should_bypass_clean_filter(uid))
         return;
 
-    if (enter_clean_eval_scope()) {
-        a->local.data0 = 1;
+    /* The seqno the kernel reports is the live policy load counter; expose the
+     * initial epoch to app callers regardless of whether the clean policydb
+     * redirect is available, so the access response matches the fake status
+     * page. */
+    a->local.data0 = 1;
+
+    if (enter_clean_eval_scope())
         a->local.data3 = 1;
-    }
 }
 
 static void before_sel_write_context(hook_fargs4_t *a, void *u)
@@ -1505,21 +1515,21 @@ static void after_sel_write_common(hook_fargs4_t *a, void *u)
     ssize_t new_ret;
     (void)u;
 
-    if (!a->local.data0)
-        return;
-
     if (a->local.data3)
         leave_clean_eval_scope();
 
-    if (a->local.data1 != 1)
+    if (!a->local.data0 || a->local.data1 != 1)
         return;
 
+    g_avd_patch_calls++;
     live_ret = (long)a->ret;
     if (live_ret > 0) {
         char *rbuf = (char *)a->arg1;
         new_ret = patch_response_seqno(rbuf, live_ret, KP_AVD_CLEAN_SEQNO);
-        if (new_ret > 0)
+        if (new_ret > 0) {
             a->ret = (uint64_t)new_ret;
+            g_avd_patch_ok++;
+        }
     }
 }
 
@@ -2599,6 +2609,38 @@ static long control(const char* args, char* __user out_msg, int outlen)
             buf[pos++] = (i == 3) ? '\n' : ' ';
         }
 
+        len = (size_t)pos;
+        if (outlen < (int)len)
+            return -EINVAL;
+        copied = compat_copy_to_user(out_msg, buf, (int)len);
+        if (copied != (int)len)
+            return -EFAULT;
+        return 0;
+    }
+
+    if (str_eq_lit(args, "avd")) {
+        char buf[64];
+        int pos = 0;
+        u64 v[2];
+        int i;
+
+        v[0] = READ_ONCE(g_avd_patch_calls);
+        v[1] = READ_ONCE(g_avd_patch_ok);
+        for (i = 0; i < 2; i++) {
+            char tmp[24];
+            int t = 0;
+            u64 x = v[i];
+
+            if (x == 0)
+                tmp[t++] = '0';
+            while (x > 0) {
+                tmp[t++] = (char)('0' + (x % 10));
+                x /= 10;
+            }
+            while (t > 0)
+                buf[pos++] = tmp[--t];
+            buf[pos++] = (i == 0) ? '/' : '\n';
+        }
         len = (size_t)pos;
         if (outlen < (int)len)
             return -EINVAL;
