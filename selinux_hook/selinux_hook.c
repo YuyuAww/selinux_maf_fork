@@ -30,7 +30,7 @@
 extern unsigned long kallsyms_lookup_name_by_suffix(const char *name);
 
 KPM_NAME("selinux_MAF_fork");
-KPM_VERSION("1.1.9.5");
+KPM_VERSION("1.1.9.6");
 KPM_LICENSE("GPL v3");
 KPM_AUTHOR("Admire, 741afb7");
 KPM_DESCRIPTION("Audit and reject Magisk /sys/fs/selinux/access probes");
@@ -783,6 +783,23 @@ static int kp_sym_match_cb(void *data, unsigned long addr)
 
 /* Resolve a D-segment data symbol via KernelPatch's exported kallsyms
  * enumerator when the kernel hides data symbols from /proc/kallsyms. */
+static bool selinux_state_layout_ok(const void *candidate)
+{
+    const u8 *p = (const u8 *)candidate;
+    unsigned long avc;
+    unsigned long ss;
+
+    /* 4.19 struct selinux_state: bool disabled, enforcing, checkreqprot,
+     * initialized, policycap[__POLICYDB_CAPABILITY_MAX == 6] -> 10 bytes,
+     * padded to 16; then struct selinux_avc *avc and struct selinux_ss *ss. */
+    if (!p || ((unsigned long)p >> 48) != 0xffffull)
+        return false;
+    avc = *(const unsigned long *)(p + 16);
+    ss = *(const unsigned long *)(p + 24);
+    return p[0] == 0 && p[1] == 1 && p[2] == 0 && p[3] == 1 &&
+           (avc >> 48) == 0xffffull && (ss >> 48) == 0xffffull;
+}
+
 static unsigned long lookup_kp_data_symbol(const char *name)
 {
     struct kp_sym_match_ctx ctx = { 0 };
@@ -790,27 +807,13 @@ static unsigned long lookup_kp_data_symbol(const char *name)
 
     /* D-segment data symbols are not present in KP's runtime kallsyms
      * (CONFIG_KALLSYMS_ALL=n on this kernel).  Only accept a self-checked
-     * selinux_state pointer: on 4.19 struct selinux_state layout is
-     * disabled=0, enforcing=1, checkreqprot=0, initialized=1,
-     * policycap[32], avc pointer, ss pointer. */
+     * selinux_state pointer. */
     kallsyms_on_each_match_symbol(kp_sym_match_cb, name, &ctx);
-    if (ctx.addr) {
-        u8 *p = (u8 *)ctx.addr;
-        unsigned long avc = *(unsigned long *)(p + 12);
-        unsigned long ss = *(unsigned long *)(p + 20);
-        if (p[0] == 0 && p[1] == 1 && p[2] == 0 && p[3] == 1 &&
-            (avc >> 48) == 0xffffull && (ss >> 48) == 0xffffull)
-            return ctx.addr;
-    }
+    if (ctx.addr && selinux_state_layout_ok((void *)ctx.addr))
+        return ctx.addr;
     addr = kallsyms_lookup_name_by_suffix(name);
-    if (addr && (addr >> 48) == 0xffffull) {
-        u8 *p = (u8 *)addr;
-        unsigned long avc = *(unsigned long *)(p + 12);
-        unsigned long ss = *(unsigned long *)(p + 20);
-        if (p[0] == 0 && p[1] == 1 && p[2] == 0 && p[3] == 1 &&
-            (avc >> 48) == 0xffffull && (ss >> 48) == 0xffffull)
-            return addr;
-    }
+    if (addr && selinux_state_layout_ok((void *)addr))
+        return addr;
     return 0;
 }
 
@@ -1123,8 +1126,27 @@ static bool finish_deferred_policy_capture(hook_fargs4_t *a, const char *stage,
     return true;
 }
 
+/*
+ * selinux_state is a D-segment object that never appears in kallsyms on this
+ * kernel (CONFIG_KALLSYMS_ALL=n), but security_load_policy() receives it as
+ * its first argument on every 4.19+ load.  Take the pointer from there so the
+ * /policy and /load gates can resolve.
+ */
+static void capture_selinux_state(void *candidate)
+{
+    if (READ_ONCE(g_selinux_state) || !candidate)
+        return;
+    if (!selinux_state_layout_ok(candidate))
+        return;
+    WRITE_ONCE(g_selinux_state, candidate);
+    pr_info("[selinux_hook] selinux_state captured from security_load_policy arg0=%px\n",
+            candidate);
+}
+
 static void before_security_load_policy(hook_fargs4_t *a, void *u)
 {
+    if (a)
+        capture_selinux_state((void *)a->arg0);
     if (READ_ONCE(g_clean_policy_blob) || READ_ONCE(g_policy_capture_in_progress))
         return;
 
@@ -2003,12 +2025,20 @@ static const struct cred *fast_current_cred(void)
 
 static bool policy_avc_allowed(u32 requested)
 {
-    /* On this kernel selinux_state is not exported; avc_has_perm() and
-     * security_policydb_len() dereference state->avc/state->ss and cannot be
-     * called with NULL.  Policy gates are only installed when g_selinux_state
-     * is resolved, so this path is unreachable at runtime. */
-    (void)requested;
-    return false;
+    void *state = READ_ONCE(g_selinux_state);
+    const struct cred *cred;
+    u32 ssid = 0;
+
+    if (!state || !avc_has_perm_fn || !security_cred_getsecid_fn)
+        return false;
+    cred = fast_current_cred();
+    if (!cred)
+        return false;
+    security_cred_getsecid_fn(cred, &ssid);
+    if (!ssid)
+        return false;
+    return avc_has_perm_fn(state, ssid, SEL_SECINITSID_SECURITY,
+                           SEL_SECCLASS_SECURITY, requested, NULL) == 0;
 }
 
 static bool policy_mirror_serialize(void **out_buf, size_t *out_len)
@@ -2238,7 +2268,7 @@ static bool install_policy_gates(void)
         !vmalloc_fn || !vmalloc_user_fn || !vfree_fn ||
         !simple_read_from_buffer_fn || !arch_copy_from_user_fn_ptr ||
         !security_policydb_len_fn || !avc_has_perm_fn ||
-        !security_cred_getsecid_fn || !g_selinux_state)
+        !security_cred_getsecid_fn)
         return false;
 
     addr_read = (unsigned long)lookup_name_optional_suffix("sel_read_policy");
@@ -2314,7 +2344,7 @@ static long init(const char *args, const char *event, void *__user r)
     filp_close_fn = (void *)lookup_name_optional_suffix("filp_close");
     kernel_read_fn = (void *)lookup_name_optional_suffix("kernel_read");
     vfs_llseek_fn = (void *)lookup_name_optional_suffix("vfs_llseek");
-    g_selinux_state = lookup_kp_data_symbol("selinux_state");
+    g_selinux_state = (void *)lookup_kp_data_symbol("selinux_state");
     if (!filp_open_fn || !filp_close_fn || !kernel_read_fn || !vfs_llseek_fn)
         pr_warn("[selinux_hook] cannot find file-read symbols: filp_open=%px filp_close=%px kernel_read=%px vfs_llseek=%px\n",
                 filp_open_fn, filp_close_fn, kernel_read_fn, vfs_llseek_fn);
@@ -2359,6 +2389,8 @@ static long init(const char *args, const char *event, void *__user r)
     if (!READ_ONCE(g_clean_policy_blob))
         snapshot_policy_file_path("/odm/etc/selinux/precompiled_sepolicy",
                                   "stock_precompiled", "module_init");
+    /* A snapshot blob is only usable once policydb_read() parses it. */
+    activate_clean_policy_blob("module_init");
     if (!security_context_to_sid_fn)
         pr_warn("[selinux_hook] cannot find security_context_to_sid, procattr clean-policy redirect unavailable\n");
     if (!policydb_read_fn || !policydb_destroy_fn)
@@ -2382,7 +2414,7 @@ static long init(const char *args, const char *event, void *__user r)
 
     if (!security_load_policy_fn) {
         pr_warn("[selinux_hook] cannot find security_load_policy, deferred clean policy capture disabled\n");
-    } else if (!READ_ONCE(g_clean_policy_blob)) {
+    } else if (!READ_ONCE(g_clean_policydb)) {
         int argc = selinux_compat_call_needed() ? 4 : 3;
 
         record_inline_hook((void *)security_load_policy_fn,
@@ -2500,13 +2532,10 @@ static sel_hook_state_t module_get_working_mode(void) // Used to identify the wo
 {
     bool redirect_supported = clean_policydb_redirect_supported();
     bool has_clean_policydb = READ_ONCE(g_clean_policydb) != NULL;
-    bool has_mirror = READ_ONCE(g_policy_mirror_ready);
-    bool gates_ok = READ_ONCE(g_policy_read_gate_ok) &&
-                    READ_ONCE(g_policy_load_gate_ok);
 
     if (!redirect_supported)
         return SEL_HOOK_STATE_UNSUPORRT;
-    if (!has_clean_policydb || !has_mirror || !gates_ok)
+    if (!has_clean_policydb)
         return SEL_HOOK_STATE_POLICYDB_REQ;
     return SEL_HOOK_STATE_NORMAL;
 }
@@ -2549,6 +2578,35 @@ static long control(const char* args, char* __user out_msg, int outlen)
         return 0;
     }
     
+    if (str_eq_lit(args, "gates")) {
+        static const char *const names[4] = { "state=", "mirror=", "read=", "load=" };
+        bool flags[4];
+        char buf[64];
+        int pos = 0;
+        int i;
+
+        flags[0] = READ_ONCE(g_selinux_state) != NULL;
+        flags[1] = READ_ONCE(g_policy_mirror_ready);
+        flags[2] = READ_ONCE(g_policy_read_gate_ok);
+        flags[3] = READ_ONCE(g_policy_load_gate_ok);
+        for (i = 0; i < 4; i++) {
+            size_t nl = str_len_safe(names[i]);
+
+            copy_bytes(buf + pos, names[i], nl);
+            pos += (int)nl;
+            buf[pos++] = flags[i] ? '1' : '0';
+            buf[pos++] = (i == 3) ? '\n' : ' ';
+        }
+
+        len = (size_t)pos;
+        if (outlen < (int)len)
+            return -EINVAL;
+        copied = compat_copy_to_user(out_msg, buf, (int)len);
+        if (copied != (int)len)
+            return -EFAULT;
+        return 0;
+    }
+
     return -EINVAL;
 }
 
