@@ -796,8 +796,8 @@ static unsigned long lookup_kp_data_symbol(const char *name)
     kallsyms_on_each_match_symbol(kp_sym_match_cb, name, &ctx);
     if (ctx.addr) {
         u8 *p = (u8 *)ctx.addr;
-        unsigned long avc = *(unsigned long *)(p + 36);
-        unsigned long ss = *(unsigned long *)(p + 44);
+        unsigned long avc = *(unsigned long *)(p + 12);
+        unsigned long ss = *(unsigned long *)(p + 20);
         if (p[0] == 0 && p[1] == 1 && p[2] == 0 && p[3] == 1 &&
             (avc >> 48) == 0xffffull && (ss >> 48) == 0xffffull)
             return ctx.addr;
@@ -805,8 +805,8 @@ static unsigned long lookup_kp_data_symbol(const char *name)
     addr = kallsyms_lookup_name_by_suffix(name);
     if (addr && (addr >> 48) == 0xffffull) {
         u8 *p = (u8 *)addr;
-        unsigned long avc = *(unsigned long *)(p + 36);
-        unsigned long ss = *(unsigned long *)(p + 44);
+        unsigned long avc = *(unsigned long *)(p + 12);
+        unsigned long ss = *(unsigned long *)(p + 20);
         if (p[0] == 0 && p[1] == 1 && p[2] == 0 && p[3] == 1 &&
             (avc >> 48) == 0xffffull && (ss >> 48) == 0xffffull)
             return addr;
