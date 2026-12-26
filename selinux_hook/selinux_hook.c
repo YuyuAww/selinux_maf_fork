@@ -95,8 +95,6 @@ static int (*avc_has_perm_fn)(void *state, u32 ssid, u32 tsid, u16 tclass,
                               u32 requested, void *auditdata);
 static void (*security_cred_getsecid_fn)(const struct cred *cred, u32 *secid);
 static int (*security_policydb_len_fn)(void *state);
-static int (*kallsyms_on_each_match_symbol_fn)(int (*fn)(void *, unsigned long), const char *, void *);
-static unsigned long (*kallsyms_lookup_name_by_suffix_fn)(const char *);
 static void *g_selinux_state;
 
 static bool g_selinux_ready;
@@ -767,19 +765,14 @@ static void *lookup_name_optional_suffix(const char *base)
 }
 
 struct kp_sym_match_ctx {
-    const char *name;
     unsigned long addr;
 };
 
 static int kp_sym_match_cb(void *data, unsigned long addr)
 {
     struct kp_sym_match_ctx *ctx = (struct kp_sym_match_ctx *)data;
-    unsigned long *symbols;
 
-    if (!ctx || !addr)
-        return 0;
-    symbols = (unsigned long *)addr;
-    if (symbols[0] == 0 && symbols[1] == 0)
+    if (!ctx || !addr || (addr >> 48) != 0xffffull)
         return 0;
     ctx->addr = addr;
     return 1;
@@ -789,17 +782,15 @@ static int kp_sym_match_cb(void *data, unsigned long addr)
  * enumerator when the kernel hides data symbols from /proc/kallsyms. */
 static unsigned long lookup_kp_data_symbol(const char *name)
 {
-    struct kp_sym_match_ctx ctx;
+    struct kp_sym_match_ctx ctx = { 0 };
+    unsigned long addr;
 
-    if (kallsyms_on_each_match_symbol_fn) {
-        ctx.name = name;
-        ctx.addr = 0;
-        kallsyms_on_each_match_symbol_fn(kp_sym_match_cb, name, &ctx);
-        if (ctx.addr)
-            return ctx.addr;
-    }
-    if (kallsyms_lookup_name_by_suffix_fn)
-        return kallsyms_lookup_name_by_suffix_fn(name);
+    kallsyms_on_each_match_symbol(kp_sym_match_cb, name, &ctx);
+    if (ctx.addr)
+        return ctx.addr;
+    addr = kallsyms_lookup_name_by_suffix(name);
+    if (addr && (addr >> 48) == 0xffffull)
+        return addr;
     return 0;
 }
 
@@ -2303,10 +2294,6 @@ static long init(const char *args, const char *event, void *__user r)
     filp_close_fn = (void *)lookup_name_optional_suffix("filp_close");
     kernel_read_fn = (void *)lookup_name_optional_suffix("kernel_read");
     vfs_llseek_fn = (void *)lookup_name_optional_suffix("vfs_llseek");
-    kallsyms_on_each_match_symbol_fn =
-        (void *)lookup_name_optional_suffix("kallsyms_on_each_match_symbol");
-    kallsyms_lookup_name_by_suffix_fn =
-        (void *)lookup_name_optional_suffix("kallsyms_lookup_name_by_suffix");
     g_selinux_state = lookup_kp_data_symbol("selinux_state");
     if (!filp_open_fn || !filp_close_fn || !kernel_read_fn || !vfs_llseek_fn)
         pr_warn("[selinux_hook] cannot find file-read symbols: filp_open=%px filp_close=%px kernel_read=%px vfs_llseek=%px\n",
@@ -2331,8 +2318,8 @@ static long init(const char *args, const char *event, void *__user r)
     log_symbol_addr("vmalloc_user", (void *)vmalloc_user_fn);
     log_symbol_addr("simple_read_from_buffer", (void *)simple_read_from_buffer_fn);
     log_symbol_addr("__arch_copy_from_user", (void *)arch_copy_from_user_fn_ptr);
-    log_symbol_addr("kallsyms_on_each_match_symbol", (void *)kallsyms_on_each_match_symbol_fn);
-    log_symbol_addr("kallsyms_lookup_name_by_suffix", (void *)kallsyms_lookup_name_by_suffix_fn);
+    log_symbol_addr("kallsyms_on_each_match_symbol", (void *)kallsyms_on_each_match_symbol);
+    log_symbol_addr("kallsyms_lookup_name_by_suffix", (void *)kallsyms_lookup_name_by_suffix);
     log_symbol_addr("selinux_state", g_selinux_state);
     log_symbol_addr("security_context_to_sid", (void *)security_context_to_sid_fn);
     log_symbol_addr("security_load_policy", (void *)security_load_policy_fn);
