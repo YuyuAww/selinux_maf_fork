@@ -1,0 +1,30 @@
+name: Apply Source Patch
+
+on:
+  push:
+    paths:
+      - ".github/workflows/apply-source-patch.yml"
+      - "netlink-clean-eval.patch"
+  workflow_dispatch:
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Apply patch and commit source
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git apply --check --reverse netlink-clean-eval.patch 2>/dev/null; then
+            echo "Patch already applied"
+            exit 0
+          fi
+          git apply --whitespace=nowarn netlink-clean-eval.patch
+          git add selinux_hook/selinux_hook.c selinux_hook/Makefile
+          git commit -m "netlink clean-eval: apply v1.1.9.3 source patch"
+          git push

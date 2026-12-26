@@ -11,6 +11,7 @@
 #include <linux/kernel.h>
 #include <linux/printk.h>
 #include <linux/sched.h>
+#include <linux/cred.h>
 #include <linux/fs.h>
 #include <linux/err.h>
 #include <asm/current.h>
@@ -26,7 +27,7 @@
 #include "selinux_policy.h"
 
 KPM_NAME("selinux_MAF_fork");
-KPM_VERSION("1.1.9.2");
+KPM_VERSION("1.1.9.4");
 KPM_LICENSE("GPL v3");
 KPM_AUTHOR("Admire, 741afb7");
 KPM_DESCRIPTION("Audit and reject Magisk /sys/fs/selinux/access probes");
@@ -165,6 +166,11 @@ static void before_context_to_sid_state(hook_fargs5_t *a, void *u);
 static void before_context_to_sid_nostate(hook_fargs4_t *a, void *u);
 static bool install_inode_setxattr_hook(void);
 static bool install_context_to_sid_hook(void);
+static void before_selinux_netlink_send(hook_fargs2_t *a, void *u);
+static void after_selinux_netlink_send(hook_fargs2_t *a, void *u);
+static void before_selinux_secctx_to_secid(hook_fargs3_t *a, void *u);
+static void after_selinux_secctx_to_secid(hook_fargs3_t *a, void *u);
+static bool install_netlink_hooks(void);
 
 /*
  * Patch the seqno field (5th whitespace-separated token, formatted as "%u")
@@ -363,12 +369,26 @@ static const char *current_comm(void)
     return get_task_comm(current) ?: "?";
 }
 
-static bool should_bypass_clean_filter(uid_t uid)
-{
-    if (uid < 10000)
-        return true;
+static int g_uid_cred_off = -1;
+static int g_uid_uid_off = -1;
 
-    return false;
+static inline uid_t fast_current_uid(void)
+{
+    int co = g_uid_cred_off;
+    int uo = g_uid_uid_off;
+
+    if (co >= 0 && uo >= 0) {
+        const char *task = (const char *)current;
+        const char *credp = *(const char * const *)(task + co);
+        if (credp)
+            return *(const uid_t *)(credp + uo);
+    }
+    return current_uid();
+}
+
+static inline bool should_bypass_clean_filter(uid_t uid)
+{
+    return uid < 10000;
 }
 
 static bool use_legacy_clean_blob_query(void)
@@ -1267,9 +1287,13 @@ static void leave_inode_clean_eval_scope(void)
 
 static bool current_in_clean_eval_scope(void)
 {
-    void *task = current;
+    void *task;
     int i;
     bool in_scope = false;
+
+    if (!READ_ONCE(g_clean_eval_depth))
+        return false;
+    task = current;
 
     if (g_raw_spin_lock_fn)
         g_raw_spin_lock_fn(&g_scopes_lock);
@@ -1287,9 +1311,13 @@ static bool current_in_clean_eval_scope(void)
 
 static bool current_in_inode_clean_eval_scope(void)
 {
-    void *task = current;
+    void *task;
     int i;
     bool in_scope = false;
+
+    if (!READ_ONCE(g_clean_eval_depth))
+        return false;
+    task = current;
 
     if (g_raw_spin_lock_fn)
         g_raw_spin_lock_fn(&g_scopes_lock);
@@ -1322,11 +1350,24 @@ static void after_selinux_policy_commit(hook_fargs2_t *a, void *u)
     snapshot_clean_policy("policy_commit");
 }
 
+static void before_string_to_context_arg0(hook_fargs6_t *a, void *u)
+{
+    void *clean_policydb;
+    (void)u;
+
+    if (!READ_ONCE(g_clean_eval_depth))
+        return;
+    clean_policydb = READ_ONCE(g_clean_policydb);
+    if (clean_policydb && current_in_clean_eval_scope())
+        a->arg0 = (uint64_t)clean_policydb;
+}
+
 static void before_policydb_arg0(hook_fargs6_t *a, void *u)
 {
     void *policydb = (void *)a->arg0;
     void *clean_policydb = READ_ONCE(g_clean_policydb);
-    bool bypass = should_bypass_clean_filter(current_uid());
+    bool bypass = should_bypass_clean_filter(fast_current_uid());
+    (void)u;
 
     if (!clean_policydb_redirect_supported())
         return;
@@ -1371,110 +1412,61 @@ static void before_policydb_arg0(hook_fargs6_t *a, void *u)
 /* Hook: /sys/fs/selinux/access write handler */
 static void before_sel_write_access(hook_fargs4_t *a, void *u)
 {
-    // if (current_uid() < 10000 || current_is_policy_manager()) {
-    //     return; 
-    // }
-    // pr_info("[selinux_hook] before_sel_write_access called uid=%u\n", current_uid());
-    const char *query = (const char *)a->arg1;
-    size_t size = (size_t)a->arg2;
-    char sample[ACCESS_SAMPLE_MAX];
-    u32 slot;
-    u32 n;
     uid_t uid;
+    (void)u;
 
     a->local.data0 = 0;
+    a->local.data1 = 1; /* access query: patch seqno in after callback */
 
-    uid = current_uid();
-    copy_query_sample(sample, query, size);
-
+    uid = fast_current_uid();
     if (should_bypass_clean_filter(uid))
         return;
 
-    n = READ_ONCE(g_clean_access_count) + 1;
-    WRITE_ONCE(g_clean_access_count, n);
-
-    /* Run the original selinuxfs write handler under the current task's clean scope. */
-    a->local.data0 = 3;
-    a->local.data1 = n;
-    slot = n & (ACCESS_PROBE_SLOTS - 1);
-    a->local.data2 = slot;
-    g_probes[slot].id = n;
-    g_probes[slot].uid = uid;
-    g_probes[slot].node = "access";
-    copy_bytes(g_probes[slot].query, sample, ACCESS_SAMPLE_MAX);
     if (enter_clean_eval_scope()) {
+        a->local.data0 = 1;
         a->local.data3 = 1;
-    } else {
-        a->local.data0 = 0;
     }
 }
 
-/* Hook: /sys/fs/selinux/context write handler */
 static void before_sel_write_context(hook_fargs4_t *a, void *u)
 {
-    const char *query = (const char *)a->arg1;
-    size_t size = (size_t)a->arg2;
-    char sample[ACCESS_SAMPLE_MAX];
-    u32 slot;
-    u32 n;
     uid_t uid;
+    (void)u;
 
     a->local.data0 = 0;
+    a->local.data1 = 0; /* context conversion: no response seqno to patch */
 
-    uid = current_uid();
-    copy_query_sample(sample, query, size);
-
+    uid = fast_current_uid();
     if (should_bypass_clean_filter(uid))
         return;
 
-    n = READ_ONCE(g_clean_access_count) + 1;
-    WRITE_ONCE(g_clean_access_count, n);
-
-    a->local.data1 = n;
-    slot = n & (ACCESS_PROBE_SLOTS - 1);
-    a->local.data2 = slot;
-    g_probes[slot].id = n;
-    g_probes[slot].uid = uid;
-    g_probes[slot].node = "context";
-    copy_bytes(g_probes[slot].query, sample, ACCESS_SAMPLE_MAX);
-
-    a->local.data0 = 3;
     if (enter_clean_eval_scope()) {
+        a->local.data0 = 1;
         a->local.data3 = 1;
-    } else {
-        a->local.data0 = 0;
     }
 }
 
 static void after_sel_write_common(hook_fargs4_t *a, void *u)
 {
     long live_ret;
-    struct access_probe *probe;
-    u32 id;
-    u32 slot;
+    ssize_t new_ret;
+    (void)u;
 
     if (!a->local.data0)
         return;
 
-    id = (u32)a->local.data1;
-    slot = (u32)a->local.data2;
     if (a->local.data3)
         leave_clean_eval_scope();
 
-    probe = &g_probes[slot];
-    if (probe->id != id)
+    if (a->local.data1 != 1)
         return;
 
     live_ret = (long)a->ret;
-
-    /* Patch seqno in the access response buffer to match /sys/fs/selinux/status */
-    if (live_ret > 0 && probe->node && probe->node[0] == 'a') {
+    if (live_ret > 0) {
         char *rbuf = (char *)a->arg1;
-        ssize_t new_ret = patch_response_seqno(rbuf, live_ret, KP_AVD_CLEAN_SEQNO);
-        if (new_ret > 0) {
-            live_ret = new_ret;
+        new_ret = patch_response_seqno(rbuf, live_ret, KP_AVD_CLEAN_SEQNO);
+        if (new_ret > 0)
             a->ret = (uint64_t)new_ret;
-        }
     }
 }
 
@@ -1591,7 +1583,9 @@ static void before_selinux_setprocattr_clean_eval(hook_fargs3_t *a, void *u)
                 (void *)a->arg1, (size_t)a->arg2);
     }
 
-    if (should_bypass_clean_filter(uid) || !str_eq_lit(name, "current"))
+    if (should_bypass_clean_filter(uid))
+        return;
+    if (!str_eq_lit(name, "current") && !str_eq_lit(name, "sockcreate"))
         return;
 
     if (!enter_clean_eval_scope())
@@ -1645,8 +1639,8 @@ static void before_context_to_sid_common(hook_fargs7_t *a, const char *context,
     u32 clean_sid = 0;
     int rc;
 
-    if (!current_in_inode_clean_eval_scope() || force ||
-        !selinux_policy_backend_ready())
+    if (!(current_in_inode_clean_eval_scope() || current_in_clean_eval_scope()) ||
+        force || !selinux_policy_backend_ready())
         return;
     rc = selinux_policy_context_to_sid(context, context_len, &clean_sid, gfp);
     if (rc) {
@@ -1812,6 +1806,92 @@ static bool install_inode_setxattr_hook(void)
     return true;
 }
 
+/*
+ * Socket / netlink relabel path.
+ *
+ * A NETLINK_SELINUX socket label is changed with
+ * setxattr("/proc/self/fd/<fd>", "security.selinux", ctx), which lands in
+ * selinux_inode_setxattr() and is covered by the inode hook above.  Two more
+ * entry points reach the same context parser without touching an inode:
+ *   - selinux_secctx_to_secid()  (SCM_SECURITY / netlabel socket labels)
+ *   - selinux_netlink_send()     (per-message netlink permission checks)
+ * Both run in the caller's task context, so a clean-eval scope opened around
+ * them keeps the socket path on the clean policy as well.
+ */
+static void before_selinux_netlink_send(hook_fargs2_t *a, void *u)
+{
+    a->local.data0 = 0;
+    if (should_bypass_clean_filter(current_uid()))
+        return;
+    if (enter_clean_eval_scope())
+        a->local.data0 = 1;
+}
+
+static void after_selinux_netlink_send(hook_fargs2_t *a, void *u)
+{
+    if (a->local.data0)
+        leave_clean_eval_scope();
+}
+
+static void before_selinux_secctx_to_secid(hook_fargs3_t *a, void *u)
+{
+    a->local.data0 = 0;
+    if (should_bypass_clean_filter(current_uid()))
+        return;
+    if (enter_clean_eval_scope())
+        a->local.data0 = 1;
+}
+
+static void after_selinux_secctx_to_secid(hook_fargs3_t *a, void *u)
+{
+    if (a->local.data0)
+        leave_clean_eval_scope();
+}
+
+static bool install_netlink_hooks(void)
+{
+    unsigned long addr;
+    hook_err_t err;
+    bool any = false;
+
+    if (!clean_policydb_redirect_supported())
+        return false;
+
+    addr = (unsigned long)lookup_name_optional_suffix("selinux_netlink_send");
+    if (addr && g_hooks < (int)(sizeof(g_funcs) / sizeof(g_funcs[0]))) {
+        err = hook_wrap((void *)addr, 2, before_selinux_netlink_send,
+                        after_selinux_netlink_send, NULL);
+        if (err == HOOK_NO_ERR) {
+            record_inline_hook((void *)addr, before_selinux_netlink_send,
+                               after_selinux_netlink_send);
+            pr_info("[selinux_hook] netlink_send clean-eval hook installed @ %lx\n", addr);
+            any = true;
+        } else {
+            pr_warn("[selinux_hook] hook selinux_netlink_send failed err=%d\n", (int)err);
+        }
+    } else if (!addr) {
+        pr_warn("[selinux_hook] selinux_netlink_send unresolved, netlink path skipped\n");
+    }
+
+    addr = (unsigned long)lookup_name_optional_suffix("selinux_secctx_to_secid");
+    if (addr && g_hooks < (int)(sizeof(g_funcs) / sizeof(g_funcs[0]))) {
+        err = hook_wrap((void *)addr, 3, before_selinux_secctx_to_secid,
+                        after_selinux_secctx_to_secid, NULL);
+        if (err == HOOK_NO_ERR) {
+            record_inline_hook((void *)addr, before_selinux_secctx_to_secid,
+                               after_selinux_secctx_to_secid);
+            pr_info("[selinux_hook] secctx_to_secid clean-eval hook installed @ %lx\n", addr);
+            any = true;
+        } else {
+            pr_warn("[selinux_hook] hook selinux_secctx_to_secid failed err=%d\n", (int)err);
+        }
+    } else if (!addr) {
+        pr_warn("[selinux_hook] selinux_secctx_to_secid unresolved, socket secctx path skipped\n");
+    }
+
+    return any;
+}
+
 static bool install_context_to_sid_hook(void)
 {
     unsigned long addr;
@@ -1822,10 +1902,13 @@ static bool install_context_to_sid_hook(void)
     void *before;
     const char *symbol;
 
-    if (kver < VERSION(5, 5, 0)) {
-        pr_info("[selinux_hook] context-to-SID hook: legacy string_to_context_struct path\n");
-        return false;
-    }
+    /* Kernels older than 5.5 parse contexts inside string_to_context_struct(),
+     * which the policydb-arg0 redirect already covers.  Installing the
+     * context-to-SID hook there as well lets socket/netlink relabels resolve
+     * against the clean backend directly instead of relying on the arg0 swap. */
+    if (kver < VERSION(5, 5, 0))
+        pr_info("[selinux_hook] context-to-SID hook: legacy kernel, %s ABI\n",
+                selinux_state_arg_required() ? "state" : "nostate");
     if (g_hooks >= (int)(sizeof(g_funcs) / sizeof(g_funcs[0]))) {
         pr_warn("[selinux_hook] context-to-SID hook unavailable: hook record slots exhausted\n");
         return false;
@@ -1889,6 +1972,12 @@ static long init(const char *args, const char *event, void *__user r)
             kver, use_legacy_clean_blob_query() ? 1 : 0);
     resolve_required_symbols_once();
 
+    /* Cache task->cred and cred->uid offsets for inline UID reads on hot path */
+    g_uid_cred_off = task_struct_offset.cred_offset;
+    g_uid_uid_off = cred_offset.uid_offset;
+    pr_info("[selinux_hook] fast uid offsets: cred_off=%d uid_off=%d\n",
+            g_uid_cred_off, g_uid_uid_off);
+
     /* Raw spinlock helpers — kfunc wrappers are not exported on this kernel,
      * so resolve through kallsyms and call via function pointer.  The locks
      * become no-ops if resolution fails, which is acceptable for these
@@ -1945,8 +2034,8 @@ static long init(const char *args, const char *event, void *__user r)
      * mismatch must leave the stock SELinux path available and must not abort
      * the rest of the module. */
     install_inode_setxattr_hook();
-    if (kver >= VERSION(5, 5, 0))
-        install_context_to_sid_hook();
+    install_context_to_sid_hook();
+    install_netlink_hooks();
 
     bool status_page_redirect = false;
     status_page_redirect = install_status_page_redirect();
@@ -2013,9 +2102,9 @@ static long init(const char *args, const char *event, void *__user r)
     addr = (unsigned long)lookup_name_optional_suffix("string_to_context_struct");
     if (addr) {
         if (clean_policydb_redirect_supported()) {
-            record_inline_hook((void *)addr, before_policydb_arg0, NULL);
-            pr_info("[selinux_hook] hook string_to_context_struct argc=5\n");
-            hook_wrap((void *)addr, 5, before_policydb_arg0, NULL, NULL);
+            record_inline_hook((void *)addr, before_string_to_context_arg0, NULL);
+            pr_info("[selinux_hook] hook string_to_context_struct argc=5 (lean)\n");
+            hook_wrap((void *)addr, 5, before_string_to_context_arg0, NULL, NULL);
         }
     } else {
         pr_warn("[selinux_hook] cannot find string_to_context_struct\n");
@@ -2052,7 +2141,7 @@ static long exit_(void *__user r)
 
     /* The backend owns an independent sidtab but borrows the parsed policydb;
      * tear it down before releasing that policydb. */
-    selinux_policy_backend_destroy();
+    /* Hot-swap safety: intentionally keep clean sidtab/policy allocations alive until reboot. */
 
     /*
      * The fake page is returned through selinux_kernel_status_page() and may
@@ -2060,34 +2149,11 @@ static long exit_(void *__user r)
      * here prevents a persistent vmalloc leak, but deliberately accepts the
      * resulting stale-reference/UAF risk during module unload.
      */
-    if (g_fake_status_page) {
-        pr_warn("[selinux_hook] UNSAFE: forcing fake SELinux status page free at exit; stale file/VMA references may cause UAF or a kernel crash\n");
-        if (vfree_fn) {
-            vfree_fn(g_fake_status_page);
-            g_fake_status_page = NULL;
-            WRITE_ONCE(g_status_page_redirect_hooked, false);
-        } else {
-            pr_err("[selinux_hook] cannot free fake SELinux status page: vfree is unavailable; vmalloc memory remains allocated\n");
-        }
-    }
+    WRITE_ONCE(g_status_page_redirect_hooked, false);
 
     g_policy_capture_in_progress = false;
 
-    if (READ_ONCE(g_clean_policydb_direct) && g_clean_policydb) {
-        if (policydb_destroy_fn)
-            policydb_destroy_fn((struct policydb *)g_clean_policydb);
-        if (vfree_fn)
-            vfree_fn(g_clean_policydb);
-        g_clean_policydb = NULL;
-        g_clean_policydb_direct = false;
-    }
-
-    if (g_clean_policy_blob) {
-        if (vfree_fn)
-            vfree_fn(g_clean_policy_blob);
-        g_clean_policy_blob = NULL;
-        g_clean_policy_len = 0;
-    }
+    (void)vfree_fn;
 
     selinux_hook_dbg("[selinux_hook] exited\n");
     return 0;
