@@ -788,12 +788,22 @@ static unsigned long lookup_kp_data_symbol(const char *name)
     struct kp_sym_match_ctx ctx = { 0 };
     unsigned long addr;
 
+    /* D-segment data symbols are not present in KP's runtime kallsyms
+     * (CONFIG_KALLSYMS_ALL=n on this kernel).  Only accept a self-checked
+     * selinux_state pointer: on 4.19 struct selinux_state begins with
+     * initialized=1, enforcing=1, and a valid ss pointer. */
     kallsyms_on_each_match_symbol(kp_sym_match_cb, name, &ctx);
-    if (ctx.addr)
-        return ctx.addr;
+    if (ctx.addr) {
+        u32 *p = (u32 *)ctx.addr;
+        if (p[0] == 1 && p[1] == 1 && (p[2] >> 48) == 0xffffull)
+            return ctx.addr;
+    }
     addr = kallsyms_lookup_name_by_suffix(name);
-    if (addr && (addr >> 48) == 0xffffull)
-        return addr;
+    if (addr && (addr >> 48) == 0xffffull) {
+        u32 *p = (u32 *)addr;
+        if (p[0] == 1 && p[1] == 1 && (p[2] >> 48) == 0xffffull)
+            return addr;
+    }
     return 0;
 }
 
