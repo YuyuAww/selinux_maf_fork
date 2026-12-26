@@ -30,7 +30,7 @@
 extern unsigned long kallsyms_lookup_name_by_suffix(const char *name);
 
 KPM_NAME("selinux_MAF_fork");
-KPM_VERSION("1.1.9.6");
+KPM_VERSION("1.1.9.7");
 KPM_LICENSE("GPL v3");
 KPM_AUTHOR("Admire, 741afb7");
 KPM_DESCRIPTION("Audit and reject Magisk /sys/fs/selinux/access probes");
@@ -2386,11 +2386,12 @@ static long init(const char *args, const char *event, void *__user r)
     /* Only use the stock precompiled policy blob when no clean Magisk
      * policy snapshot exists.  Never call security_read_policy(NULL, ...)
      * on this kernel: it dereferences state->ss and panics immediately. */
-    if (!READ_ONCE(g_clean_policy_blob))
-        snapshot_policy_file_path("/odm/etc/selinux/precompiled_sepolicy",
-                                  "stock_precompiled", "module_init");
-    /* A snapshot blob is only usable once policydb_read() parses it. */
-    activate_clean_policy_blob("module_init");
+    /* Do not snapshot /odm/etc/selinux/precompiled_sepolicy as the clean
+     * policy: it is an older build that lacks the types and contexts the live
+     * policy gained later, and evaluating context_to_sid / setcontext against
+     * it denies every app process transition (zygote aborts).  Only a blob
+     * captured from security_load_policy() or the Magisk policy file may be
+     * parsed into g_clean_policydb. */
     if (!security_context_to_sid_fn)
         pr_warn("[selinux_hook] cannot find security_context_to_sid, procattr clean-policy redirect unavailable\n");
     if (!policydb_read_fn || !policydb_destroy_fn)
