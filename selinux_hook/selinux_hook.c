@@ -21,10 +21,13 @@
 #include <uapi/linux/fs.h>
 #include <security.h>
 #include <ksyms.h>
+#include <kallsyms.h>
 #include <hook.h>
 #include <kpmodule.h>
 #include <kputils.h>
 #include "selinux_policy.h"
+
+extern unsigned long kallsyms_lookup_name_by_suffix(const char *name);
 
 KPM_NAME("selinux_MAF_fork");
 KPM_VERSION("1.1.9.5");
