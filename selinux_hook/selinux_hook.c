@@ -95,7 +95,7 @@ static int (*avc_has_perm_fn)(void *state, u32 ssid, u32 tsid, u16 tclass,
                               u32 requested, void *auditdata);
 static void (*security_cred_getsecid_fn)(const struct cred *cred, u32 *secid);
 static int (*security_policydb_len_fn)(void *state);
-static unsigned long (*kallsyms_on_each_match_symbol_fn)(int (*fn)(void *, unsigned long), const char *, void *);
+static int (*kallsyms_on_each_match_symbol_fn)(int (*fn)(void *, unsigned long), const char *, void *);
 static unsigned long (*kallsyms_lookup_name_by_suffix_fn)(const char *);
 static void *g_selinux_state;
 
